@@ -28,20 +28,19 @@ CLIO_OPTIMIZED_CHECKS=1 ./build.sh --check performance,fullscreen
 
 首次构建根据`package-lock.json`安装依赖。预览版和测试版使用独立的应用标识，存放在`.build`中。日常测试、优化测试和发布版分别缓存Swift可执行文件。切换模式时按源码内容、文件列表、编译选项和工具链检查缓存。`Tests/Build.py`检查保留旧时间戳的源码替换。必要时用`CLIO_FORCE_REBUILD=1`强制重新编译Swift。
 
-正式构建先验证签名，再整体替换项目根目录的Clio.app。若替换后签名检查失败，脚本会恢复旧版。构建使用本机临时签名，未做Apple公证。
+正式构建先验证签名，再整体替换项目根目录的Clio.app。若替换后签名检查失败，脚本会恢复旧版。
 
 Sources目录使用Swift、AppKit、PDFKit和PDFium。Web目录使用CodeMirror、markdown-it和KaTeX，构建后由WKWebView离线加载。第三方来源和许可见Vendor/PDFium及应用资源中的Web/LICENSES.txt。
 
 ## 打包
 
-先在`Resources/Info.plist`更新显示版本和递增的构建号。通过上述检查并构建后，按应用内的版本号生成压缩包和校验文件。使用Python的zipfile标记中文文件名的UTF-8编码。
+通过上述检查并构建后，按应用内的版本号生成压缩包。使用Python的zipfile标记中文文件名的UTF-8编码。
 
 ```bash
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Clio.app/Contents/Info.plist)
 archive="Clio-$version-macOS-arm64.zip"
 mkdir -p Releases
 python3 -m zipfile -c "Releases/$archive" Clio.app
-(cd Releases && shasum -a 256 "$archive" > "$archive.sha256")
 ```
 
-发布前将压缩包解压到空目录，对其中的应用运行`codesign --verify --deep --strict Clio.app`。将压缩包和校验文件附到对应的GitHub Release，仓库只跟踪源码、文档及构建所需的资源。
+发布前将压缩包解压到空目录，对其中的应用运行`codesign --verify --deep --strict Clio.app`。将压缩包附到对应的GitHub Release，仓库只跟踪源码、文档及构建所需的资源。
