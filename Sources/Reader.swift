@@ -62,7 +62,10 @@ final class PageCanvas: PDFView {
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let original = super.hitTest(point) else { return nil }
-        if host?.stage.railFloats == true && NSApp.currentEvent?.type == .leftMouseDown { return self }
+        if NSApp.currentEvent?.type == .leftMouseDown {
+            host?.stage.stopSidebarMotion()
+            if host?.stage.railFloats == true { return self }
+        }
         if host?.cropMode == true || host?.editing == true
             || NSApp.currentEvent?.modifierFlags.contains(.command) == true
         {
@@ -289,6 +292,7 @@ final class PageCanvas: PDFView {
     override func go(to selection: PDFSelection) { visit { super.go(to: selection) } }
     override func go(to rect: CGRect, on page: PDFPage) { visit { super.go(to: rect, on: page) } }
     override func magnify(with event: NSEvent) {
+        host?.stage.stopSidebarMotion()
         host?.fitting = "manual"
         super.magnify(with: event)
     }
@@ -590,6 +594,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         scrollHost.fill(pdf)
         scrollHost.fill(overlay)
         stage.reader = self
+        stage.wantsLayer = true
+        stage.clipsToBounds = true
         stage.autoresizesSubviews = false
         stage.addSubview(scrollHost)
         pins.reader = self
@@ -670,6 +676,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     }
     @objc func canvasResized() {
         eraseFrame = nil
+        guard !changingSidebar else { return }
         endHover()
         if !floatBar.isHidden { selectText() }
         if cropMode { positionCropBar() }
@@ -692,6 +699,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     }
 
     @objc func metrics() {
+        guard !changingSidebar else { return }
         if editing { clearEditHover() }
         if !floatBar.isHidden { selectText() }
         if cropMode { positionCropBar() }
@@ -719,6 +727,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: task)
     }
     @objc func scrolled() {
+        guard !changingSidebar else { return }
         if !trail.busy { eraseFrame = nil }
         if editing { clearEditHover() }
         if cropMode { positionCropBar() }
@@ -958,6 +967,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         objects = []
         drawing = DrawingSnapshot(base: data, marks: marks, baseID: baseID)
         liveMarks = notes
+        stage.stopSidebarMotion()
+        sidebarPosition = nil
         trail.silent { pdf.document = d }
         // PDFKit resets its scale limits when a new document is installed.
         pdf.minScaleFactor = 0.1
@@ -1073,6 +1084,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     }
     func setPageLayout(_ mode: PDFDisplayMode) {
         guard pdf.displayMode != mode, commitInlineIfNeeded() else { return }
+        stage.stopSidebarMotion()
+        sidebarPosition = nil
         let anchor = ReadingPosition(self)
         if let clip {
             NotificationCenter.default.removeObserver(
@@ -1099,6 +1112,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         metrics()
     }
     private func applyScale(_ scale: CGFloat) {
+        stage.stopSidebarMotion()
+        sidebarPosition = nil
         let anchor = ReadingPosition(self)
         trail.silent {
             pdf.autoScales = false
@@ -1107,8 +1122,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
             anchor?.restore(in: self)
         }
     }
-    func fitScale(for mode: String) -> CGFloat? {
-        guard let p = visiblePage else { return nil }
+    func fitScale(for mode: String, page: PDFPage? = nil) -> CGFloat? {
+        guard let p = page ?? visiblePage else { return nil }
         let box = pdf.convert(p.bounds(for: pdf.displayBox), from: p)
         let w = box.width / pdf.scaleFactor
         let h = box.height / pdf.scaleFactor
@@ -1130,28 +1145,89 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         if mode == "page" { trail.silent { pdf.go(to: p) } }
         metrics()
     }
-    func setNavigator(_ shown: Bool, mode: ReadingNavigator.Mode? = nil) {
+    private var changingSidebar = false
+    private var sidebarPosition: (viewport: CGRect, point: ReadingPosition)?
+
+    private func sidebarAnchor() -> ReadingPosition? {
+        // PDFKit clamps the scroll origin when a spread or the whole document
+        // fits. Reuse the original point only until the reader scrolls away.
+        if let saved = sidebarPosition, saved.viewport == clip?.bounds,
+            pdf.displayMode == .singlePageContinuous || pdf.displayMode == .twoUpContinuous
+        {
+            return saved.point
+        }
+        // Preserve the distribution of whitespace above and below a fully
+        // visible sheet. Pinning the viewport center could cut off the first
+        // or last page when the sidebar closes and the sheet grows again.
+        if fitting == "page", let page = visiblePage {
+            let sheet = pdf.convert(page.bounds(for: pdf.displayBox), from: page)
+            let space = pdf.bounds.height - sheet.height
+            if space > 1, sheet.minY >= 0, sheet.maxY <= pdf.bounds.height {
+                return ReadingPosition(self, relativeY: sheet.minY / space)
+            }
+        }
+        return ReadingPosition(self)
+    }
+
+    func setNavigator(_ shown: Bool, mode: ReadingNavigator.Mode? = nil, animated: Bool = true) {
         if shown, let folder = (owner ?? previewOwner)?.desk?.folder, folder.floating {
             folder.toggleVisibility()
         }
         endHover()
         floatBar.isHidden = true
-        navigatorVisible = shown
-        if shown {
-            if nav == nil {
-                let panel = ReadingNavigator(self)
-                nav = panel
-                stage.addSubview(panel)
+        if shown && nav == nil {
+            let panel = ReadingNavigator(self)
+            panel.isHidden = true
+            panel.wantsLayer = true
+            nav = panel
+            stage.addSubview(panel)
+        }
+        if let nav {
+            if navigatorVisible != shown {
+                layoutSubtreeIfNeeded()
+                stage.changeSidebar(nav, animated: animated) { layoutSidebar(nav, shown: shown) }
+            } else if !animated {
+                stage.stopSidebarMotion()
+                stage.place()
             }
-            stage.place()
-            if let nav { nav.show(mode ?? nav.normalMode) }
-        } else {
-            nav?.hide()
-            stage.place()
+            if shown { nav.show(mode ?? nav.normalMode) }
         }
         resultList.chosen = showsResults
         refresh?()
     }
+
+    // Resolve the new width, zoom and reading point in a single layout pass.
+    // The 60 ms window-resize debounce must not re-fit the page a second time.
+    private func layoutSidebar(_ nav: ReadingNavigator, shown: Bool) {
+        let anchor = sidebarAnchor()
+        let page = anchor.flatMap { current?.page(at: $0.page) } ?? visiblePage
+        let oldSize = pdf.bounds.size
+        changingSidebar = true
+        trail.silent {
+            navigatorVisible = shown
+            if !shown { nav.hide() }
+            stage.place()
+            scrollHost.layoutSubtreeIfNeeded()
+            guard oldSize != pdf.bounds.size else { return }
+            resizeTask?.cancel()
+            resizeTask = nil
+            if fitting != "manual", let scale = fitScale(for: fitting, page: page),
+                abs(pdf.scaleFactor - scale) > 0.0001
+            {
+                pdf.scaleFactor = scale
+            }
+            if let anchor {
+                anchor.restore(in: self)
+                if let clip { sidebarPosition = (clip.bounds, anchor) }
+            }
+        }
+        changingSidebar = false
+        if oldSize != pdf.bounds.size {
+            suppression = max(suppression, Date().addingTimeInterval(0.22))
+            metrics()
+        }
+    }
+
     var showsResults: Bool { navigatorVisible && nav?.mode == .results }
     func toggleNavigator() {
         if !findBar.isHidden {

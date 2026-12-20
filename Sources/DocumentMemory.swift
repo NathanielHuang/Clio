@@ -33,7 +33,7 @@ struct ReaderMemory: Codable {
     func apply(_ r: Reader) {
         r.stage.preferredSidebarWidth = width
         if shown || r.navigatorVisible {
-            r.setNavigator(shown, mode: sidebar.flatMap(ReadingNavigator.Mode.init))
+            r.setNavigator(shown, mode: sidebar.flatMap(ReadingNavigator.Mode.init), animated: false)
         }
         reading?.restore(r)
     }

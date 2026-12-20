@@ -17,7 +17,131 @@ final class ReadingStage: NSView {
         }
         return super.hitTest(point)
     }
+
+    private static let slideKey = "Clio.sidebar"
+    private var motion: SidebarMotion?
+
+    private final class SidebarMotion {
+        let panel: CALayer
+        let edge: CGFloat
+        weak var unclipped: CALayer?
+
+        init(_ panel: CALayer, from edge: CGFloat) {
+            self.panel = panel
+            self.edge = edge
+        }
+    }
+
+    // Closing releases the live thumbnail list immediately. Keep only the
+    // sidebar pixels for the slide out, never an image of the PDF.
+    private func outgoingPanel(_ nav: ReadingNavigator) -> CALayer? {
+        guard let bitmap = nav.bitmapImageRepForCachingDisplay(in: nav.bounds) else { return nil }
+        nav.cacheDisplay(in: nav.bounds, to: bitmap)
+        guard let image = bitmap.cgImage else { return nil }
+        let panel = CALayer()
+        panel.contents = image
+        panel.frame = nav.frame.offsetBy(dx: -nav.frame.width, dy: 0)
+        panel.zPosition = 1
+        if railFloats, let rail = nav.layer {
+            panel.shadowOpacity = rail.shadowOpacity
+            panel.shadowRadius = rail.shadowRadius
+            panel.shadowOffset = rail.shadowOffset
+        }
+        return panel
+    }
+
+    func changeSidebar(_ nav: ReadingNavigator, animated: Bool, layout: () -> Void) {
+        guard animated, let reader, let container = layer, window?.isVisible == true,
+            !isHiddenOrHasHiddenAncestor, !bounds.isEmpty, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        else {
+            stopSidebarMotion()
+            layout()
+            return
+        }
+        let page = reader.visiblePage
+        func paperFrame() -> CGRect {
+            guard let page else { return .zero }
+            let box = reader.pdf.convert(page.bounds(for: reader.pdf.displayBox), from: page)
+            return convert(box, from: reader.pdf)
+        }
+
+        // Reverse a running transition at its on-screen position.
+        var paper = paperFrame()
+        var edge = reader.navigatorVisible ? nav.frame.width : 0
+        if let motion {
+            edge = motion.panel.presentation()?.frame.maxX ?? motion.edge
+            if let ink = reader.overlay.layer, let visible = ink.presentation(), let stage = container.presentation() {
+                paper = visible.convert(ink.convert(paper, from: container), to: stage)
+            }
+        }
+        stopSidebarMotion()
+        let panel = reader.navigatorVisible ? outgoingPanel(nav) : nav.layer
+        layout()
+        let distance = edge - (reader.navigatorVisible ? nav.frame.width : 0)
+        guard let panel, nav.frame.width > 0, distance.isFinite, abs(distance) > 0.5 else { return }
+
+        let slide = SidebarMotion(panel, from: edge)
+        motion = slide
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [weak self, weak slide] in
+            guard let self, let slide, self.motion === slide else { return }
+            self.stopSidebarMotion()
+        }
+        defer { CATransaction.commit() }
+        if !reader.navigatorVisible { container.addSublayer(panel) }
+        let shift = CABasicAnimation(keyPath: "transform")
+        shift.duration = 0.20 * sqrt(min(1, abs(distance) / nav.frame.width))
+        shift.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 0.68, 0.30, 1)
+        shift.fromValue = NSValue(caTransform3D: CATransform3DMakeTranslation(distance, 0, 0))
+        shift.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        panel.add(shift, forKey: Self.slideKey)
+
+        let target = paperFrame()
+        guard target.width > 0, paper.width > 0, target != paper else { return }
+        // Clip at the pane edge until the narrower viewport is in place.
+        if let clip = reader.clip?.layer, clip.masksToBounds {
+            slide.unclipped = clip
+            clip.masksToBounds = false
+        }
+        // Animate the paper and ink in their own coordinate spaces. The
+        // scrollbars stay put and PDFKit only lays out the final zoom once.
+        let ratio = paper.width / target.width
+        for case let sheet? in [reader.pdf.documentView?.layer, reader.overlay.layer] {
+            guard let parent = sheet.superlayer else { continue }
+            let old = parent.convert(paper, from: container)
+            let new = parent.convert(target, from: container)
+            let pivot = sheet.position
+            var initial = CATransform3DMakeScale(ratio, ratio, 1)
+            initial.m41 = old.midX - pivot.x - (new.midX - pivot.x) * ratio
+            initial.m42 = old.midY - pivot.y - (new.midY - pivot.y) * ratio
+            shift.fromValue = NSValue(caTransform3D: initial)
+            sheet.add(shift, forKey: Self.slideKey)
+        }
+    }
+
+    func stopSidebarMotion() {
+        guard let motion else { return }
+        self.motion = nil
+        motion.unclipped?.masksToBounds = true
+        motion.panel.removeAnimation(forKey: Self.slideKey)
+        if motion.panel !== reader?.nav?.layer { motion.panel.removeFromSuperlayer() }
+        reader?.pdf.documentView?.layer?.removeAnimation(forKey: Self.slideKey)
+        reader?.overlay.layer?.removeAnimation(forKey: Self.slideKey)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        canvasTone.setFill()
+        dirtyRect.fill()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { stopSidebarMotion() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     func resizeSidebar(to newWidth: CGFloat) {
+        stopSidebarMotion()
         guard bounds.width > 0 else { return }
         let maxW = min(420, max(222, (bounds.width * 0.45).rounded()))
         preferredSidebarWidth = min(maxW, max(180, newWidth.rounded()))
@@ -47,7 +171,10 @@ final class ReadingStage: NSView {
         }
         let area = CGRect(x: left, y: 0, width: max(1, width - left), height: bounds.height)
         let rect = reader.pins.place(in: area, hidden: railFloats || reader.cropMode)
-        if reader.scrollHost.frame != rect { reader.scrollHost.frame = rect }
+        if reader.scrollHost.frame != rect {
+            stopSidebarMotion()
+            reader.scrollHost.frame = rect
+        }
     }
 
     private func configureShadow(on view: NSView, floating value: Bool) {
