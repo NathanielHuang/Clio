@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.nate.clio.reader</string>
+<key>CFBundleName</key><string>Clio</string>
+<key>CFBundleDisplayName</key><string>Clio</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+<key>CFBundleExecutable</key><string>Clio</string>
+<key>CFBundleIconFile</key><string>ClioBook.icns</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>26</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSHumanReadableCopyright</key><string>Clio · 本地文档阅读器</string>
+<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTTypeIdentifier</key><string>local.nate.clio.workspace</string>
+<key>UTTypeDescription</key><string>Clio工作空间</string>
+<key>UTTypeConformsTo</key><array><string>public.json</string></array>
+<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>cliospace</string></array></dict>
+</dict></array>
+<key>CFBundleDocumentTypes</key><array>
+<dict><key>CFBundleTypeName</key><string>Clio工作空间</string><key>LSItemContentTypes</key><array><string>local.nate.clio.workspace</string></array><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Owner</string></dict>
+<dict><key>CFBundleTypeName</key><string>PDF文档</string><key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string></dict>
+<dict><key>CFBundleTypeName</key><string>Markdown、TeX和纯文本</string><key>CFBundleTypeExtensions</key><array><string>tex</string><string>latex</string><string>md</string><string>mdown</string><string>markdown</string><string>bib</string><string>txt</string><string>csv</string><string>tsv</string><string>log</string><string>dat</string><string>sty</string><string>cls</string><string>json</string><string>c</string><string>h</string><string>py</string></array><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string></dict>
+<dict><key>CFBundleTypeName</key><string>图片</string><key>LSItemContentTypes</key><array><string>public.image</string></array><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string></dict>
+</array>
+</dict></plist>

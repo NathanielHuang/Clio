@@ -1,0 +1,82 @@
+% !TEX program = xelatex
+\documentclass[UTF8,fontset=fandol,11pt]{ctexart}
+\usepackage[paperwidth=165mm,paperheight=202mm,hmargin=21mm,vmargin=24mm]{geometry}
+\usepackage{amsmath,float,tikz,fancyhdr,hyperref}
+\usetikzlibrary{arrows.meta}
+\definecolor{flow}{HTML}{087B86}
+\definecolor{link}{HTML}{126EB7}
+\definecolor{ink}{HTML}{24303E}
+\hypersetup{colorlinks=true,linkcolor=link,pdftitle={圆柱绕流}}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\color{gray}流体力学讲义}
+\rhead{\small\color{gray}圆柱绕流}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\setlength{\headheight}{16pt}
+\setlength{\parskip}{5pt}
+\linespread{1.25}
+\ctexset{section={format={\Large\bfseries\color{ink}},name={,},number=\arabic{section}}}
+\begin{document}
+\color{ink}
+\section{几何参数}
+取圆柱截面的圆心为原点，直径记为$D$。均匀来流沿$x$轴正方向运动，远离圆柱处的速度记为$U_\infty$。
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth,scale=1.15]
+\draw[fill=black!3,thick] (0,0) circle (1.37);
+\foreach \y in {-1.6,-0.8,...,1.6}{\draw[flow,->,thick](-4,\y)--(-2.35,\y);}
+\node at (-3.2,2.15) {$U_\infty$};
+\draw[gray,->](-1.7,0)--(4.05,0) node[right] {$x$};
+\draw[gray,->](0,-2.2)--(0,2.2) node[right] {$y$};
+\draw[gray,dashed](0,-1.37)--(2.65,-1.37) (0,1.37)--(2.65,1.37);
+\draw[<->](2.35,-1.37)--(2.35,1.37) node[pos=.72,right] {$D$};
+\fill(0,0) circle(.04) node[below left] {$O$};
+\end{tikzpicture}
+\caption{圆柱直径和坐标系}\label{fig:geometry}
+\end{figure}
+沿圆柱表面，从迎流侧的驻点开始量取角度$\theta$。在这个二维势流模型中，圆柱上方和下方的流线互为镜像。
+\newpage
+\section{圆柱附近的流线}
+沿用\hyperref[fig:geometry]{图1}中的坐标系，在上游等间距选取一组流线，观察流体绕过圆柱时的路径。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth,scale=1.06]
+\foreach \a in {1,...,9}{
+\pgfmathsetmacro{\offset}{0.18*\a-0.075}
+\foreach \sgn in {-1,1}{
+\draw[flow!85!black,thin](-5,\sgn*\offset) .. controls (-2.1,\sgn*\offset) and (-1.2,{\sgn*(.99+.139*\a)}) .. (0,{\sgn*(.99+.139*\a)}) .. controls (1.2,{\sgn*(.99+.139*\a)}) and (2.1,\sgn*\offset) .. (5,\sgn*\offset);
+}}
+\draw[flow,->](-5,0)--(-2.75,0);
+\draw[flow](-2.75,0)--(-1,0) (1,0)--(5,0);
+\draw[flow,->](1,0)--(2.75,0);
+\draw[thick,fill=black!3](0,0) circle(1);
+\draw[gray](-.12,0)--(.12,0) (0,-.12)--(0,.12);
+\end{tikzpicture}
+\caption{均匀来流下的流线示意图}\label{fig:flow}
+\end{figure}
+
+流线在圆柱前方分开，在上下两侧最为密集。流体绕过圆柱后，流线逐渐恢复到来流方向。
+
+接下来考察圆柱表面的压力变化，见\hyperref[sec:pressure]{第3节}。
+\newpage
+\section{表面压力分布}\label{sec:pressure}
+理想势流中，圆柱表面的压力系数可以写为
+\begin{equation}
+ C_p(\theta)=\frac{p-p_\infty}{\tfrac12\rho U_\infty^2}
+ =1-4\sin^2\theta .
+\end{equation}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=0.026cm,y=1.0cm,>=Stealth]
+\foreach \y in {-3,-2,...,1}{\draw[black!15] (0,\y) node[left,ink] {\small$\y$}--(360,\y);}
+\foreach \x in {0,90,180,270,360}{\draw[black!15] (\x,-3) node[below,ink] {\small$\x^\circ$}--(\x,1);}
+\draw[->](0,-3)--(0,1.45) node[left] {$C_p$};
+\draw[->](0,-3)--(386,-3) node[right] {$\theta$};
+\draw[flow,very thick,samples=121,domain=0:360] plot (\x,{1-4*sin(\x)^2});
+\end{tikzpicture}
+\caption{压力系数沿周向的变化}
+\end{figure}
+在前后驻点处，压力系数均为1。圆柱上下两侧的压力系数达到最小值$-3$。
+\end{document}

@@ -1,0 +1,9 @@
+.build/
+Clio.app/
+/Clio-*-macOS-arm64.zip
+/Releases/
+node_modules/
+.DS_Store
+*.synctex.gz
+*.xcuserstate
+*.swp

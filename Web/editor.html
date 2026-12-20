@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src clio-asset:; font-src 'self'">
+  <link rel="stylesheet" href="editor.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main data-mode="0">
+    <section id="editor" aria-label="源码"></section>
+    <div id="drag" role="separator" tabindex="0" aria-label="调整源码和预览宽度" aria-orientation="vertical" aria-valuenow="50"></div>
+    <section id="previewDock" aria-label="Markdown预览">
+      <div id="preview" tabindex="0"><article></article></div>
+    </section>
+  </main>
+  <template id="finder">
+    <section class="finder" role="search">
+      <div class="find-row">
+        <label>
+          <svg viewBox="0 0 16 16"><circle cx="6.5" cy="6.5" r="4.6"/><path d="M10 10L14 14"/></svg>
+          <input type="text" name="search" main-field="true" spellcheck="false" autocomplete="off" aria-label="查找" placeholder="查找">
+          <output role="status"></output>
+        </label>
+        <button type="button" data-action="previous" aria-label="上一个" title="上一个　⇧⌘G"><svg viewBox="0 0 16 16"><path d="M3 10L8 5L13 10"/></svg></button>
+        <button type="button" data-action="next" aria-label="下一个" title="下一个　⌘G"><svg viewBox="0 0 16 16"><path d="M3 6L8 11L13 6"/></svg></button>
+        <button type="button" data-action="close" aria-label="关闭查找" title="关闭　Esc"><svg viewBox="0 0 16 16"><path d="M4 4L12 12M4 12L12 4"/></svg></button>
+      </div>
+    </section>
+  </template>
+  <script src="editor.js"></script>
+</body>
+</html>
