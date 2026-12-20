@@ -2,7 +2,7 @@
 
 面向Apple Silicon和macOS15或更高版本。构建需要Apple命令行开发工具、Node.js、npm和Python3。编译TeX示例和运行集成检查使用`/Library/TeX/texbin`。使用已构建的应用无需Node.js。
 
-在仓库根目录运行`./build.sh --release`即可生成`Clio.app`。构建脚本会安装锁定的前端依赖。源码已经附带三个示例文稿和Apple Silicon版PDFium。
+在仓库根目录运行`./build.sh --release`即可生成`Clio.app`。源码已经附带三个示例文稿和Apple Silicon版PDFium。
 
 日常修改只跑相关分组，例如`./build.sh --check editing,reading`。图形测试使用独立的后台窗口。
 
@@ -34,13 +34,13 @@ Sources目录使用Swift、AppKit、PDFKit和PDFium。Web目录使用CodeMirror�
 
 ## 打包
 
-先在`Resources/Info.plist`更新显示版本和递增的构建号。通过上述检查并构建后，按应用内的版本号生成压缩包和校验文件。
+先在`Resources/Info.plist`更新显示版本和递增的构建号。通过上述检查并构建后，按应用内的版本号生成压缩包和校验文件。使用Python的zipfile标记中文文件名的UTF-8编码。
 
 ```bash
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Clio.app/Contents/Info.plist)
 archive="Clio-$version-macOS-arm64.zip"
 mkdir -p Releases
-ditto -c -k --norsrc --keepParent Clio.app "Releases/$archive"
+python3 -m zipfile -c "Releases/$archive" Clio.app
 (cd Releases && shasum -a 256 "$archive" > "$archive.sha256")
 ```
 
