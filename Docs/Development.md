@@ -34,13 +34,32 @@ Sources目录使用Swift、AppKit、PDFKit和PDFium。Web目录使用CodeMirror�
 
 ## 打包
 
-通过上述检查并构建后，按应用内的版本号生成压缩包。使用Python的zipfile标记中文文件名的UTF-8编码。
+正式版使用只读DMG。打包时在独立的Python环境中安装`dmgbuild==1.6.7`。
+
+首次打包或清理`.build`后，打开[1.0.1安装包](https://github.com/NathanielHuang/Clio/releases/download/v1.0.1/Clio-1.0.1-macOS-arm64.dmg)，在仓库根目录执行`cp "/Volumes/Clio 1.0.1/.background.tiff" .build/Clio.tiff`，再推出安装盘。这个文件包含两种分辨率的背景。
 
 ```bash
-version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Clio.app/Contents/Info.plist)
-archive="Clio-$version-macOS-arm64.zip"
-mkdir -p Releases
-python3 -m zipfile -c "Releases/$archive" Clio.app
+python3 - <<'PY'
+from pathlib import Path
+import plistlib
+from dmgbuild import build_dmg
+
+app = Path("Clio.app").resolve()
+version = plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleShortVersionString"]
+image = Path(f"Releases/Clio-{version}-macOS-arm64.dmg")
+image.parent.mkdir(exist_ok=True)
+if image.exists():
+    raise FileExistsError(image)
+build_dmg(str(image.resolve()), f"Clio {version}", settings=dict(
+    files=[str(app)], symlinks={"Applications": "/Applications"},
+    icon=str(app / "Contents/Resources/ClioBook.icns"),
+    background=str(Path(".build/Clio.tiff").resolve(strict=True)),
+    window_rect=((256, 160), (768, 540)), icon_size=112, text_size=13,
+    icon_locations={"Clio.app": (209, 365), "Applications": (559, 365)},
+    grid_spacing=54, arrange_by=None, format="UDZO", compression_level=9,
+    filesystem="HFS+", size="64M",
+))
+PY
 ```
 
-发布前将压缩包解压到空目录，对其中的应用运行`codesign --verify --deep --strict Clio.app`。将压缩包附到对应的GitHub Release，仓库只跟踪源码、文档及构建所需的资源。
+发布前用`hdiutil verify`校验镜像。打开DMG，检查背景、图标位置和“应用程序”快捷方式。将应用复制到空目录，在该目录运行`codesign --verify --deep --strict Clio.app`。将DMG附到对应的GitHub Release，下载后与本地文件逐字节比对。
