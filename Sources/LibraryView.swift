@@ -28,6 +28,7 @@ private final class LibraryRows: NSView {
 final class LibraryView: NSView {
     private weak var desk: Desk?
     private let wordmark = NSImageView()
+    private let resume = LibraryAction(.resume, "返回阅读")
     private let create = LibraryAction(.create, "新建")
     private let open = LibraryAction(.open, "打开")
     private let section = RecentHeading(labelWithString: "最近打开")
@@ -63,6 +64,11 @@ final class LibraryView: NSView {
         wordmark.imageScaling = .scaleProportionallyUpOrDown
         wordmark.setAccessibilityLabel("Clio")
         updateWordmark()
+        resume.handler = { [weak d] in d?.leaveHome() }
+        resume.isHidden = d.tabs.isEmpty
+        if !d.tabs.isEmpty {
+            resume.toolTip = "返回当前阅读" + (d.tabs.count > 1 ? "（共\(d.tabs.count)份文稿）" : "")
+        }
         create.handler = { [weak self] in self?.newDocumentMenu() }
         open.handler = { [weak d] in _ = d?.choose() }
         open.keyEquivalent = "\r"
@@ -107,7 +113,7 @@ final class LibraryView: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(recentsChanged), name: Desk.recentsChanged, object: nil)
         // Keep the departing ink behind the next page when the gap closes.
-        for view in [wordmark, create, open, section, switcher, mist, list, undoClear] as [NSView] {
+        for view in [wordmark, resume, create, open, section, switcher, mist, list, undoClear] as [NSView] {
             addSubview(view)
         }
         reloadRows()
@@ -347,6 +353,8 @@ final class LibraryView: NSView {
         // Keep the header anchored in the upper-middle regardless of recent document count.
         let top = max(46, min(88, floor(bounds.height * 0.11)))
         wordmark.frame = NSRect(x: left, y: top + 7, width: 88, height: 44)
+        resume.isHidden = desk?.tabs.isEmpty != false
+        resume.frame = NSRect(x: left + width - 298, y: top + 12, width: 102, height: 34)
         create.frame = NSRect(x: left + width - 186, y: top + 12, width: 99, height: 34)
         open.frame = NSRect(x: left + width - 77, y: top + 12, width: 77, height: 34)
         let second = top + 58 + gap
@@ -465,7 +473,7 @@ private class LibraryButton: NSButton {
 }
 
 private final class LibraryAction: LibraryButton {
-    enum Role { case open, create }
+    enum Role { case open, create, resume }
     let role: Role
     init(_ role: Role, _ title: String) {
         self.role = role
@@ -495,6 +503,13 @@ private final class LibraryAction: LibraryButton {
         NSColor.labelColor.withAlphaComponent(0.12).setStroke()
         path.lineWidth = 0.65
         path.stroke()
+        if role == .resume {
+            symbol("arrow.uturn.backward", 20, 12.5, LibraryStyle.iris)
+            text(
+                title, font: NSFont(name: "PingFangSC-Regular", size: 13) ?? .systemFont(ofSize: 13),
+                color: ink, x: 34, y: bounds.midY, width: 58)
+            return
+        }
         symbol(primary ? "folder" : "plus", 22, 13, ink)
         text(
             title, font: NSFont(name: "PingFangSC-Regular", size: 13) ?? .systemFont(ofSize: 13),

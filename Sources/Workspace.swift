@@ -46,7 +46,7 @@ extension Desk {
         }
     }
     func cycle(_ direction: Int) {
-        guard let active, !tabs.isEmpty else { return }
+        guard !showingHome, let active, !tabs.isEmpty else { return }
         let order = focusedTabs.count > 1 ? focusedTabs : visible
         guard let i = order.firstIndex(where: { $0 === active }) else { return }
         activate(order[(i + order.count + direction) % order.count])

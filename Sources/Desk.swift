@@ -9,6 +9,8 @@ final class Desk: NSObject, NSWindowDelegate {
         defer: false)
     let root = DropRoot(canvasTone), header = WorkspaceHeader(), split = PaneDeck()
     var tabs = [Document](), active: Document?
+    var showingHome = false
+    var readingDocument: Document? { showingHome ? nil : active }
     var tree: PaneTree?
     var folder: FolderSidebar?
     var workspace: WorkspaceBinding?
@@ -31,9 +33,10 @@ final class Desk: NSObject, NSWindowDelegate {
     private var priorPair: [ObjectIdentifier] = []
     private var landing: LibraryView?
     private var comparisonEditors = [Editor]()
+    let examples = Bundle.main.resourceURL!.appendingPathComponent("Examples", isDirectory: true).normalized
     private var exampleNames: [String] { ["圆柱绕流.pdf", "圆柱绕流.tex", "阅读笔记.md"] }
     func example(_ url: URL) -> Bool {
-        url.folder.path == examples.path && exampleNames.contains(url.name)
+        exampleNames.contains(url.name) && (url.folder.path == examples.path || url.normalized.folder.path == examples.path)
     }
     // URL equality also compares the base URL. A relative bundle URL and a
     // URL received from Finder can point to precisely the same file.
@@ -69,7 +72,6 @@ final class Desk: NSObject, NSWindowDelegate {
         let files: [URL]
         let dates: [String: Date]
     }
-    var examples: URL { Bundle.main.resourceURL!.appendingPathComponent("Examples", isDirectory: true) }
     var visible: [Document] { groups.map(\.selected) }
     var pair: [ObjectIdentifier] { right == nil ? [] : visible.map(ObjectIdentifier.init) }
 
@@ -141,7 +143,7 @@ final class Desk: NSObject, NSWindowDelegate {
                     return nil
                 }
             }
-            if event.type == .scrollWheel && s.right != nil && s.linkedPDF {
+            if event.type == .scrollWheel && !s.showingHome && s.right != nil && s.linkedPDF {
                 for d in s.visible
                 where d !== s.active
                     && d.body.bounds.contains(d.body.convert(event.locationInWindow, from: nil))
@@ -149,8 +151,8 @@ final class Desk: NSObject, NSWindowDelegate {
                     s.focus(d)
                 }
             }
-            if event.type == .scrollWheel { return s.wheelEvent(event) }
-            if event.type == .keyDown, event.keyCode == 53, let doc = s.active, doc.cropping {
+            if event.type == .scrollWheel { return s.showingHome ? event : s.wheelEvent(event) }
+            if event.type == .keyDown, event.keyCode == 53, !s.showingHome, let doc = s.active, doc.cropping {
                 if let r = doc.visiblePDF, r.cropMode {
                     r.beginCrop()
                 } else {
@@ -158,7 +160,7 @@ final class Desk: NSObject, NSWindowDelegate {
                 }
                 return nil
             }
-            if event.type == .keyDown,
+            if event.type == .keyDown, !s.showingHome,
                 event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
                 event.charactersIgnoringModifiers == "c", let doc = s.active, doc.cropping,
                 !(s.window.firstResponder === doc.editor?.web && doc.editor?.previewHasFocus == false)
@@ -166,7 +168,7 @@ final class Desk: NSObject, NSWindowDelegate {
                 doc.clipAction(.copy)
                 return nil
             }
-            if event.type == .otherMouseDown, let r = s.active?.visiblePDF {
+            if event.type == .otherMouseDown, !s.showingHome, let r = s.active?.visiblePDF {
                 if event.buttonNumber == 3 {
                     r.goBack()
                     return nil
@@ -176,11 +178,11 @@ final class Desk: NSObject, NSWindowDelegate {
                     return nil
                 }
             }
-            if event.type == .keyDown, event.keyCode == 48, event.modifierFlags.contains(.control) {
+            if event.type == .keyDown, !s.showingHome, event.keyCode == 48, event.modifierFlags.contains(.control) {
                 s.cycle(event.modifierFlags.contains(.shift) ? -1 : 1)
                 return nil
             }
-            if event.type == .mouseMoved {
+            if event.type == .mouseMoved, !s.showingHome {
                 for doc in s.visible {
                     guard let r = doc.reader ?? doc.editor?.reader, !r.isHiddenOrHasHiddenAncestor
                     else { continue }
@@ -194,7 +196,7 @@ final class Desk: NSObject, NSWindowDelegate {
                     }
                 }
             }
-            if event.type == .leftMouseDown && s.right != nil {
+            if event.type == .leftMouseDown && !s.showingHome && s.right != nil {
                 if s.split.hitTest(s.root.convert(event.locationInWindow, from: nil)) is PaneDivider {
                     return event
                 }
@@ -221,8 +223,8 @@ final class Desk: NSObject, NSWindowDelegate {
                     }
                 }
             }
-            if event.type == .leftMouseDown, s.handlePreviewClick(event) { return nil }
-            if event.type == .keyDown,
+            if event.type == .leftMouseDown, !s.showingHome, s.handlePreviewClick(event) { return nil }
+            if event.type == .keyDown, !s.showingHome,
                 event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command],
                 let digit = Int(event.charactersIgnoringModifiers ?? ""), digit > 0,
                 digit <= s.focusedTabs.count
@@ -238,9 +240,11 @@ final class Desk: NSObject, NSWindowDelegate {
                 s.nextCheckpoint = Date().addingTimeInterval(2)
                 s.checkpointWorkspace()
             }
-            for d in s.visible {
-                d.pollDisk()
-                if d.kind == "tex" { d.editor?.pollProject() }
+            if !s.showingHome {
+                for d in s.visible {
+                    d.pollDisk()
+                    if d.kind == "tex" { d.editor?.pollProject() }
+                }
             }
         }
         layout()
@@ -258,7 +262,7 @@ final class Desk: NSObject, NSWindowDelegate {
     }
     func remember(_ file: URL) {
         if file.path.contains("/.build/Checks/")
-            || (file.path.hasPrefix(Bundle.main.bundleURL.path + "/") && !example(file))
+            || (FileSafety.isBundled(file) && !example(file))
         {
             return
         }
@@ -444,7 +448,34 @@ final class Desk: NSObject, NSWindowDelegate {
             }
         }
     }
+    func showHome() {
+        if tabs.isEmpty {
+            showingHome = false
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard !showingHome, active?.reader?.commitInlineIfNeeded() != false else { return }
+        showingHome = true
+        layout()
+        window.makeKeyAndOrderFront(nil)
+    }
+    func leaveHome() {
+        if showingHome { showReading() }
+    }
+    // Install the updated pane tree only once, after the tab or workspace is ready.
+    func showReading() {
+        showingHome = false
+        layout()
+    }
+    func toggleHome() {
+        if showingHome { leaveHome() } else { showHome() }
+    }
     func focus(_ d: Document) {
+        if showingHome {
+            active = d
+            showReading()
+            return
+        }
         guard d !== active else { return }
         if active?.reader?.commitInlineIfNeeded() == false { return }
         active = d
@@ -455,7 +486,7 @@ final class Desk: NSObject, NSWindowDelegate {
         doc.pollDisk()
         guard active?.reader?.commitInlineIfNeeded() != false else { return }
         if let g = group(of: doc) {
-            if g.selected === doc {
+            if g.selected === doc && !showingHome {
                 focus(doc)
                 focusContent()
                 return
@@ -465,7 +496,7 @@ final class Desk: NSObject, NSWindowDelegate {
         } else {
             insertTab(doc, in: target ?? group(of: active))
         }
-        layout()
+        showReading()
     }
     func focusContent() {
         guard let d = active else { return }
@@ -513,6 +544,7 @@ final class Desk: NSObject, NSWindowDelegate {
             workspace = nil
         }
         tabs.remove(at: i)
+        if tabs.isEmpty { showingHome = false }
         removeTab(doc)
         layout()
         return true
@@ -541,11 +573,16 @@ final class Desk: NSObject, NSWindowDelegate {
         doc.clearDraft()
         doc.editor?.pending?.cancel()
         tabs.remove(at: i)
+        if tabs.isEmpty { showingHome = false }
         removeTab(doc)
         if active === doc { active = visible.first }
         for d in allTabs?() ?? tabs where d.linkedNote === doc { d.linkedNote = nil }
     }
-    func closeActive() { if let d = active { close(d) } else { window.performClose(nil) } }
+    func closeActive() {
+        if showingHome { leaveHome() }
+        else if let active { close(active) }
+        else { window.performClose(nil) }
+    }
     func allowClose() -> Bool {
         for d in tabs { if !d.closeIfNeeded() { return false } }
         let saved = checkpointWorkspace()
@@ -564,6 +601,7 @@ final class Desk: NSObject, NSWindowDelegate {
         tabs = []
         workspace = nil
         active = nil
+        showingHome = false
         tree = nil
         layout()
         return true
@@ -589,7 +627,7 @@ final class Desk: NSObject, NSWindowDelegate {
     }
     private func updateWindowLimits() {
         let area = window.screen?.visibleFrame ?? WindowLayout.visible
-        let base = tree?.minimum ?? .zero
+        let base = showingHome ? .zero : (tree?.minimum ?? .zero)
         let size = NSSize(
             width: min(max(720, base.width), area.width), height: min(max(470, base.height), area.height))
         if window.minSize != size { window.minSize = size }
@@ -636,8 +674,7 @@ final class Desk: NSObject, NSWindowDelegate {
     }
     func alignWindowButtons() {
         guard !window.styleMask.contains(.fullScreen), root.window === window else { return }
-        let center =
-            root.bounds.maxY - (header.isHidden && folder == nil ? 14 : (WorkspaceHeader.height - 1) / 2)
+        let center = root.bounds.maxY - (WorkspaceHeader.height - 1) / 2
         for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             guard let button = window.standardWindowButton(kind), let host = button.superview else { continue }
             let y = host.convert(CGPoint(x: 0, y: center), from: root).y
@@ -646,13 +683,17 @@ final class Desk: NSObject, NSWindowDelegate {
         }
     }
     func setWindowTitle() {
-        folder?.select(active?.file)
-        let name = active?.title ?? "Clio"
-        let title = workspace.map { name + " · " + $0.file.stem + ($0.paused ? "（自动保存已暂停）" : "") } ?? name
-        let edited = active?.dirty ?? false
+        let currentDoc = readingDocument
+        folder?.select(currentDoc?.file)
+        let name = currentDoc?.title ?? "Clio"
+        let title =
+            currentDoc == nil
+            ? "Clio"
+            : (workspace.map { name + " · " + $0.file.stem + ($0.paused ? "（自动保存已暂停）" : "") } ?? name)
+        let edited = currentDoc?.dirty ?? false
         if window.title != title { window.title = title }
         if window.isDocumentEdited != edited { window.isDocumentEdited = edited }
-        if window.representedURL != active?.file { window.representedURL = active?.file }
+        if window.representedURL != currentDoc?.file { window.representedURL = currentDoc?.file }
         alignWindowButtons()
         updateCommands?()
     }
@@ -663,14 +704,15 @@ final class Desk: NSObject, NSWindowDelegate {
         header.refresh()
     }
     func placeViews() {
-        let h: CGFloat = active == nil ? 0 : WorkspaceHeader.height
+        let showDocs = active != nil && !showingHome
+        let h: CGFloat = showDocs ? WorkspaceHeader.height : 0
         let bounds = root.bounds
         let rect = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - h))
         if split.frame != rect { split.frame = rect }
-        header.isHidden = active == nil
+        header.isHidden = !showDocs
         folder?.place(in: bounds)
         let reading = bounds.divided(atDistance: folder?.dockWidth ?? 0, from: .minXEdge).remainder
-        tree?.place(reading, desk: self)
+        if showDocs { tree?.place(reading, desk: self) }
         landing?.frame = reading
         let lowest = groups.map { $0.frame.maxY - h }.min() ?? rect.maxY
         header.frame = CGRect(x: 0, y: lowest, width: bounds.width, height: max(0, bounds.height - lowest))
@@ -679,15 +721,18 @@ final class Desk: NSObject, NSWindowDelegate {
     }
     func layout() {
         arranging = true
-        if !canLink || Set(priorPair) != Set(pair) { linkedPDF = false }
+        let showDocs = !showingHome && !visible.isEmpty
+        if !showingHome {
+            if !canLink || Set(priorPair) != Set(pair) { linkedPDF = false }
+            let next = right == nil ? [] : visible.compactMap { $0.editor }
+            for e in comparisonEditors where !next.contains(where: { $0 === e }) { e.setComparison(false) }
+            for e in next where !comparisonEditors.contains(where: { $0 === e }) { e.setComparison(true) }
+            comparisonEditors = next
+            priorPair = pair
+        }
         setWindowTitle()
-        let next = right == nil ? [] : visible.compactMap { $0.editor }
-        for e in comparisonEditors where !next.contains(where: { $0 === e }) { e.setComparison(false) }
-        for e in next where !comparisonEditors.contains(where: { $0 === e }) { e.setComparison(true) }
-        comparisonEditors = next
-        priorPair = pair
         updateWindowLimits()
-        let shownIDs = Set(visible.map(ObjectIdentifier.init))
+        let shownIDs = showDocs ? Set(visible.map(ObjectIdentifier.init)) : Set<ObjectIdentifier>()
         for d in tabs {
             d.reader?.endHover()
             d.editor?.reader?.endHover()
@@ -698,7 +743,7 @@ final class Desk: NSObject, NSWindowDelegate {
                 }
             }
         }
-        var views = visible.map { $0.body }
+        var views = showDocs ? visible.map { $0.body } : []
         if views.isEmpty {
             let empty = LibraryView(self)
             landing = empty
@@ -706,11 +751,11 @@ final class Desk: NSObject, NSWindowDelegate {
         } else {
             landing = nil
         }
-        let attached = visible.compactMap { $0.body.superview !== split ? $0.visiblePDF : nil }
+        let attached = showDocs ? visible.compactMap { $0.body.superview !== split ? $0.visiblePDF : nil } : []
         if !split.arrangedSubviews.elementsEqual(views, by: { $0 === $1 }) {
             window.makeFirstResponder(nil)
         }
-        split.install(views, handles: tree?.dividers ?? [])
+        split.install(views, handles: showDocs ? (tree?.dividers ?? []) : [])
         placeViews()
         header.refresh()
         root.layoutSubtreeIfNeeded()
@@ -721,19 +766,23 @@ final class Desk: NSObject, NSWindowDelegate {
         }
         arranging = false
         updateCommands?()
-        focusContent()
+        if showDocs { focusContent() }
     }
-    var canFind: Bool { active != nil && active?.kind != "image" }
+    var canFind: Bool { readingDocument != nil && readingDocument?.kind != "image" }
     func find() {
         guard canFind else { return }
-        if active?.reader?.organizer != nil { active?.reader?.closeOrganizer() }
-        if let r = active?.reader { r.find() } else { active?.editor?.findInPlace() }
+        if readingDocument?.reader?.organizer != nil { readingDocument?.reader?.closeOrganizer() }
+        if let r = readingDocument?.reader { r.find() } else { readingDocument?.editor?.findInPlace() }
     }
     func nextHit(_ direction: Int) {
-        if let r = active?.reader { r.nextHit(direction) } else { active?.editor?.nextMatch(direction) }
+        if let r = readingDocument?.reader {
+            r.nextHit(direction)
+        } else {
+            readingDocument?.editor?.nextMatch(direction)
+        }
     }
     func zoom(_ delta: Int) {
-        guard let d = active else { return }
+        guard let d = readingDocument else { return }
         if d.kind == "tex", let e = d.editor {
             if !e.previewHasFocus || d.visiblePDF == nil {
                 if delta == 0 { e.setSourceZoom(1) } else { e.stepSourceZoom(delta) }
@@ -751,8 +800,8 @@ final class Desk: NSObject, NSWindowDelegate {
         }
     }
     func exportPDF() {
-        guard let d = active, let e = d.editor else {
-            active?.exportCopy()
+        guard let d = readingDocument, let e = d.editor else {
+            readingDocument?.exportCopy()
             return
         }
         if d.kind == "tex" {
@@ -770,7 +819,7 @@ final class Desk: NSObject, NSWindowDelegate {
                     alert("文稿已更新，请检查预览后重新导出")
                     return
                 }
-                guard dest.ext == "pdf", !dest.normalized.path.hasPrefix(Bundle.main.bundleURL.path + "/")
+                guard dest.ext == "pdf", !FileSafety.isBundled(dest.normalized)
                 else {
                     alert("请选择有效的PDF文件名")
                     return

@@ -23,6 +23,7 @@ final class DropRoot: Surface {
         return hit
     }
     private func target(_ sender: NSDraggingInfo) -> TabGroup? {
+        if desk?.showingHome == true { return nil }
         let point = convert(sender.draggingLocation, from: nil)
         return desk?.groups.first { $0.frame.contains(point) } ?? desk?.group(of: desk?.active)
     }

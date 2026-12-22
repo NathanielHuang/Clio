@@ -25,6 +25,79 @@ md.renderer.rules.image = (tokens,i,...args) => {
   return originalImage(tokens,i,...args)
 }
 
+// Only recognize standalone disclosure markers. Keep raw HTML disabled, even
+// inside a summary. The normal block parser owns fences, lists and tables.
+const disclosureStart=/^<details(?:\s+(open)(?:\s*=\s*(?:"(?:open)?"|'(?:open)?'|open))?)?\s*>\s*(?:<summary\s*>(.*?)<\/summary\s*>)?$/i
+const summaryLine=/^<summary\s*>(.*?)<\/summary\s*>$/i
+md.block.ruler.before('fence','disclosure',(state,start,end,silent)=>{
+  if(state.src[state.bMarks[start]+state.tShift[start]]!=='<' || state.sCount[start]-state.blkIndent>=4) return false
+  const line=i=>state.src.slice(state.bMarks[i]+state.tShift[i],state.eMarks[i]).trimEnd()
+  const raw=line(start), open=disclosureStart.exec(raw)
+  if(!open && !/^<\/details\s*>$/i.test(raw)) return false
+  if(silent) return true
+  let next=start+1, title=open?.[2]
+  if(open && title===undefined) {
+    const i=state.skipEmptyLines(next)
+    if(i<end && state.sCount[i]>=state.blkIndent && state.sCount[i]-state.blkIndent<4) {
+      title=summaryLine.exec(line(i))?.[1]
+      if(title!==undefined) next=i+1
+    }
+  }
+  const t=state.push('disclosure','',0)
+  t.map=[start,next]
+  t.content=state.getLines(start,next,state.blkIndent,false)
+  if(open) t.meta={expanded:!!open[1],title:title?.trim()||'详情'}
+  state.line=next
+  return true
+},{alt:['paragraph','reference','blockquote','list']})
+
+// Pair within the same Markdown container, after code blocks have been
+// consumed. An unfinished edit must never hide the rest of the document.
+md.core.ruler.after('block','disclosures',state=>{
+  if(!/<\/details\s*>/i.test(state.src)) return
+  const stack=[]
+  for(const t of state.tokens) {
+    while(stack.length && stack.at(-1).level>t.level) stack.pop()
+    if(t.type!=='disclosure') continue
+    if(t.meta) stack.push(t)
+    else if(stack.at(-1)?.level===t.level) {
+      const start=stack.pop()
+      if(stack.length+t.level>=state.md.options.maxNesting) continue
+      start.type='details_open'
+      start.tag=t.tag='details'
+      start.nesting=1
+      t.type='details_close'
+      t.nesting=-1
+    }
+  }
+  let depth=0
+  const result=[]
+  for(const t of state.tokens) {
+    if(t.type==='details_close') depth--
+    t.level+=depth
+    result.push(t)
+    if(t.type!=='details_open') continue
+    depth++
+    if(t.meta.expanded) {
+      t.attrSet('open','')
+      t.attrSet('data-default-open','')
+    }
+    const label=new state.Token('summary_open','summary',1)
+    const inline=new state.Token('inline','',0)
+    const close=new state.Token('summary_close','summary',-1)
+    label.block=inline.block=close.block=true
+    label.level=close.level=t.level+1
+    inline.level=t.level+2
+    label.map=inline.map=[t.map[1]-1,t.map[1]]
+    inline.content=t.meta.title
+    inline.children=[]
+    result.push(label,inline,close)
+  }
+  state.tokens=result
+})
+md.renderer.rules.disclosure=(tokens,i,options,env,renderer)=>
+  '<p'+renderer.renderAttrs(tokens[i])+'>'+md.utils.escapeHtml(tokens[i].content)+'</p>\n'
+
 // Parse the source before punctuation handling so \(...\), \[...\], subscripts
 // and TeX escapes survive Markdown. Code spans and fences have their own rules.
 const mathCache=new Map()
@@ -128,9 +201,10 @@ md.renderer.rules.rendered_inline=(tokens,i)=>tokens[i].content
 md.core.ruler.push('sourcepos',state=>{
   const seen=new Map()
   const {next,references}=state.env
-  let budget=8*1024*1024
+  let budget=8*1024*1024, depth=0
   for(let i=0;i<state.tokens.length;i++) {
     const t=state.tokens[i]
+    if(t.type==='details_close') depth--
     if(t.type==='inline' || t.type==='reused_inline') {
       const reused=t.type==='reused_inline'
       if(reused || (next && budget>0 && !(references && t.content.includes('[')))) {
@@ -145,8 +219,10 @@ md.core.ruler.push('sourcepos',state=>{
       continue
     }
     if(!t.map || t.nesting===-1 || t.hidden) continue
-    if(t.level===0 || t.type==='list_item_open' || t.type==='table_open' || t.type==='tr_open' || t.type==='displaymath')
+    if(t.level===depth || t.type==='summary_open' || t.type==='details_open' ||
+        t.type==='list_item_open' || t.type==='table_open' || t.type==='tr_open' || t.type==='displaymath')
       t.attrSet('data-line',String(t.map[0]+1))
+    if(t.type==='details_open') depth++
     if(t.type==='heading_open') {
       const key=(state.tokens[i+1]?.content||'').trim().toLowerCase().replace(/\s+/g,'-')
       const count=seen.get(key)||0
@@ -187,6 +263,37 @@ function shiftLines(node,delta) {
   for(const child of node.querySelectorAll('[data-line]')) child.dataset.line=+child.dataset.line+delta
 }
 
+// Edits inside a disclosure replace its containing block. Carry over the
+// reader's choice unless the source explicitly changed the open attribute.
+function retainDisclosures(article,start,end,fragment) {
+  const incoming=fragment.querySelectorAll('details')
+  if(!incoming.length || start===end) return
+  const choices=new Map(), previous=[]
+  const title=el=>el.firstElementChild.textContent
+  function remember(el) {
+    const key=title(el)
+    previous.push(el)
+    if(!choices.has(key)) choices.set(key,[])
+    choices.get(key).push(el)
+  }
+  for(let i=start;i<end;i++) {
+    const block=article.children[i]
+    if(block.matches('details')) remember(block)
+    for(const el of block.querySelectorAll('details')) remember(el)
+  }
+  for(const [index,el] of incoming.entries()) {
+    const old=choices.get(title(el))?.shift() ?? (incoming.length===previous.length && previous[index])
+    if(old && old.dataset.defaultOpen===el.dataset.defaultOpen) el.open=old.open
+  }
+}
+
+export function revealDetails(node) {
+  // A hit on a summary is already visible in its own closed disclosure.
+  const start=node.closest('summary')?.parentElement||node
+  for(let p=start.parentElement?.closest('details');p;p=p.parentElement?.closest('details'))
+    if(!p.open) p.open=true
+}
+
 export function renderArticle(article,source,previous) {
   const {blocks:old=[],offsets:priorLines=[],inline:prior}=previous||{}
   const offsets=[], inline=new Map()
@@ -203,6 +310,7 @@ export function renderArticle(article,source,previous) {
   if(start<oldEnd || start<newEnd) {
     const holder=document.createElement('template')
     holder.innerHTML=blocks.slice(start,newEnd).join('')
+    retainDisclosures(article,start,oldEnd,holder.content)
     for(let i=start;i<newEnd;i++) shiftLines(holder.content.children[i-start],offsets[i])
     const region=new Range()
     region.setStart(article,start)

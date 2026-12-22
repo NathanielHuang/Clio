@@ -2,9 +2,56 @@ import AppKit
 import PDFKit
 import WebKit
 
+final class HomeMenuController: NSObject, NSMenuDelegate {
+    private weak var mainMenu: NSMenu?
+    private weak var homeMenu: NSMenu?
+    private var onTrigger: () -> Void
+    private var openedOtherMenu = false
+    private var lastEventTime: TimeInterval = -1
+    private var observers = [NSObjectProtocol]()
+
+    init(mainMenu: NSMenu, homeMenu: NSMenu, onTrigger: @escaping () -> Void) {
+        self.mainMenu = mainMenu
+        self.homeMenu = homeMenu
+        self.onTrigger = onTrigger
+        super.init()
+        let center = NotificationCenter.default
+        observers.append(
+            center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) {
+                [weak self] note in
+                guard let self, let menu = note.object as? NSMenu else { return }
+                if menu === self.mainMenu {
+                    self.openedOtherMenu = false
+                } else if menu !== self.homeMenu {
+                    self.openedOtherMenu = true
+                }
+            })
+        observers.append(
+            center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) {
+                [weak self] note in
+                guard let self, let menu = note.object as? NSMenu, menu === self.mainMenu else { return }
+                self.openedOtherMenu = false
+            })
+    }
+    deinit {
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
+    }
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === homeMenu, !openedOtherMenu, let event = NSApp.currentEvent,
+            event.type == .leftMouseDown, event.timestamp != lastEventTime
+        else { return }
+        lastEventTime = event.timestamp
+        menu.cancelTrackingWithoutAnimation()
+        mainMenu?.cancelTrackingWithoutAnimation()
+        DispatchQueue.main.async { [weak self] in self?.onTrigger() }
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate {
     var desks = [Desk]()
     var refreshCommands: (() -> Void)?
+    private var homeMenuController: HomeMenuController?
     private var activeDesk: Desk? {
         if let key = desks.first(where: { $0.window.isKeyWindow }) { return key }
         if let main = desks.first(where: { $0.window.isMainWindow }) { return main }
@@ -123,6 +170,14 @@ final class App: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         for tab in desks.flatMap(\.tabs) { tab.editor?.runner.cancel() }
     }
+    func toggleHome() {
+        if let current = activeDesk {
+            current.toggleHome()
+        } else {
+            let d = createDesk(primary: true)
+            d.window.makeKeyAndOrderFront(nil)
+        }
+    }
     func makeMenus() {
         let bar = NSMenu()
         func group(_ name: String) -> NSMenu {
@@ -137,17 +192,27 @@ final class App: NSObject, NSApplicationDelegate {
         app.addItem(.separator())
         app.addItem(Choice("隐藏Clio", "h") { NSApp.hide(nil) })
         app.addItem(Choice("退出Clio", "q") { NSApp.terminate(nil) })
+        let home = group("主页")
+        let homeAction = Choice("回到主页") { self.toggleHome() }
+        homeAction.image = systemIcon("house", 14)
+        home.addItem(homeAction)
+        homeMenuController = HomeMenuController(mainMenu: bar, homeMenu: home) { [weak self] in
+            self?.toggleHome()
+        }
+        home.delegate = homeMenuController
         let file = group("文件")
         let current: () -> Desk? = { [weak self] in self?.activeDesk }
-        let hasFile = { current()?.active != nil }
-        let canWrite = { current()?.active != nil && current()?.active?.kind != "image" }
-        let isPDF = { current()?.active?.kind == "pdf" }
+        let reading: () -> Document? = { current()?.readingDocument }
+        let hasReading = { reading() != nil }
+        let hasTabs = { current()?.tabs.isEmpty == false }
+        let canWrite = { reading() != nil && reading()?.kind != "image" }
+        let isPDF = { reading()?.kind == "pdf" }
         let showsPDF = {
-            guard let pdf = current()?.active?.visiblePDF else { return false }
+            guard let pdf = reading()?.visiblePDF else { return false }
             return pdf.organizer == nil
         }
-        let isMD = { current()?.active?.kind == "md" }
-        let isTeX = { current()?.active?.kind == "tex" }
+        let isMD = { reading()?.kind == "md" }
+        let isTeX = { reading()?.kind == "tex" }
         file.addItem(Choice("新建笔记", "n") { self.desk.add() })
         file.addItem(Choice("新建TeX文档", "n", [.command, .shift]) { self.desk.add("tex") })
         file.addItem(Choice("新建纯文本") { self.desk.add("txt") })
@@ -158,52 +223,52 @@ final class App: NSObject, NSApplicationDelegate {
         file.addItem(Choice("打开…", "o") { self.desk.choose() })
         file.addItem(Choice("打开文件夹…", "o", [.command, .shift]) { self.desk.chooseFolder() })
         file.addItem(Choice("打开工作空间…") { self.desk.chooseWorkspace() })
-        let saveSpace = Choice("保存工作空间…") { current()?.saveWorkspace() }.when(hasFile)
+        let saveSpace = Choice("保存工作空间…") { current()?.saveWorkspace() }.when(hasTabs)
         let closeSpace = Choice("关闭工作空间") { current()?.closeWorkspace() }
         file.addItem(saveSpace)
         file.addItem(closeSpace)
         file.addItem(.separator())
+        let close = Choice("关闭文档", "w") {
+            if let key = NSApp.keyWindow, !(key.delegate is Desk) {
+                key.performClose(nil)
+            } else {
+                current()?.closeActive()
+            }
+        }
+        file.addItem(close)
         file.addItem(
-            Choice("关闭文档", "w") {
-                if let key = NSApp.keyWindow, !(key.delegate is Desk) {
-                    key.performClose(nil)
-                } else {
-                    current()?.closeActive()
-                }
+            Choice("刷新文档", "r") { reading()?.refreshDocument() }.when {
+                reading()?.canRefresh == true
             })
+        file.addItem(Choice("保存", "s") { reading()?.save() }.when(canWrite))
         file.addItem(
-            Choice("刷新文档", "r") { current()?.active?.refreshDocument() }.when {
-                current()?.active?.canRefresh == true
-            })
-        file.addItem(Choice("保存", "s") { current()?.active?.save() }.when(canWrite))
-        file.addItem(
-            Choice("另存为…", "s", [.command, .shift]) { current()?.active?.save(as: true) }.when(canWrite))
+            Choice("另存为…", "s", [.command, .shift]) { reading()?.save(as: true) }.when(canWrite))
         file.addItem(
             Choice("导出…", "e", [.command, .shift]) { current()?.exportPDF() }.when {
                 isPDF() || isTeX() || isMD()
             })
-        let build = Choice("编译TeX", "b") { current()?.active?.compile() }.when(isTeX)
+        let build = Choice("编译TeX", "b") { reading()?.compile() }.when(isTeX)
         file.addItem(build)
         let edit = group("编辑")
         func nativeInput() -> NSTextView? { NSApp.keyWindow?.firstResponder as? NSTextView }
         func step(_ redo: Bool) {
             if let manager = nativeInput()?.undoManager {
                 if redo { manager.redo() } else { manager.undo() }
-            } else if let p = current()?.active?.reader {
+            } else if let p = reading()?.reader {
                 p.undo(redo)
             } else {
-                current()?.active?.editor?.command(redo ? "redo" : "undo")
+                reading()?.editor?.command(redo ? "redo" : "undo")
             }
         }
         edit.addItem(
             Choice("撤销", "z") { step(false) }.when {
                 nativeInput()?.undoManager?.canUndo
-                    ?? (current()?.active?.reader.map { !$0.history.isEmpty } ?? canWrite())
+                    ?? (reading()?.reader.map { !$0.history.isEmpty } ?? canWrite())
             })
         edit.addItem(
             Choice("重做", "z", [.command, .shift]) { step(true) }.when {
                 nativeInput()?.undoManager?.canRedo
-                    ?? (current()?.active?.reader.map { !$0.future.isEmpty } ?? canWrite())
+                    ?? (reading()?.reader.map { !$0.future.isEmpty } ?? canWrite())
             })
         edit.addItem(.separator())
         for (title, key, action) in [
@@ -217,36 +282,36 @@ final class App: NSObject, NSApplicationDelegate {
         edit.addItem(Choice("上一个结果", "g", [.shift, .command]) { current()?.nextHit(-1) }.when(canWrite))
         edit.addItem(.separator())
         edit.addItem(
-            Choice("框选截图", "a", [.command, .shift]) { current()?.active?.capture() }.when {
-                current()?.active?.canCapture == true
+            Choice("框选截图", "a", [.command, .shift]) { reading()?.capture() }.when {
+                reading()?.canCapture == true
             })
         edit.addItem(
-            Choice("固定选区", "p", [.command, .shift]) { current()?.active?.clipAction(.pin) }.when {
-                guard let doc = current()?.active else { return false }
+            Choice("固定选区", "p", [.command, .shift]) { reading()?.clipAction(.pin) }.when {
+                guard let doc = reading() else { return false }
                 return doc.cropping || doc.markdownPreview != nil || doc.visiblePDF?.pdf.currentSelection != nil
             })
         edit.addItem(
-            Choice("摘录到笔记", "m", [.command, .shift]) { current()?.active?.clipAction(.note) }.when {
-                current()?.active?.canCapture == true
+            Choice("摘录到笔记", "m", [.command, .shift]) { reading()?.clipAction(.note) }.when {
+                reading()?.canCapture == true
             })
         let markdownStart = edit.items.count
         edit.addItem(.separator())
         for (title, key, command) in [("加粗", "b", "bold"), ("斜体", "i", "italic"), ("插入链接…", "k", "insertLink")]
         {
             edit.addItem(
-                Choice(title, key) { current()?.active?.editor?.command(command) }.when {
-                    isMD() && current()?.active?.editor?.mode != 2
+                Choice(title, key) { reading()?.editor?.command(command) }.when {
+                    isMD() && reading()?.editor?.mode != 2
                 })
         }
         let view = group("显示")
-        let split = Choice("拆分文档", "\\") { current()?.toggleSplit() }.when(hasFile)
+        let split = Choice("拆分文档", "\\") { current()?.toggleSplit() }.when(hasReading)
         view.addItem(split)
         view.addItem(
             Choice("同步滚动两份PDF", "l", [.command, .shift]) { current()?.toggleLinked() }.when {
-                current()?.canLink == true
+                current()?.showingHome == false && current()?.canLink == true
             })
         view.addItem(
-            Choice("在预览中定位", "j") { current()?.active?.editor?.command("jump") }.when {
+            Choice("在预览中定位", "j") { reading()?.editor?.command("jump") }.when {
                 isMD() || isTeX()
             })
         let projectFiles = Choice("文件夹", "p", [.command, .option]) {
@@ -254,52 +319,52 @@ final class App: NSObject, NSApplicationDelegate {
         }
         view.addItem(projectFiles)
         view.addItem(.separator())
-        view.addItem(Choice("放大", "=") { current()?.zoom(1) }.when(hasFile))
-        view.addItem(Choice("缩小", "-") { current()?.zoom(-1) }.when(hasFile))
-        view.addItem(Choice("实际大小", "0") { current()?.zoom(0) }.when(hasFile))
+        view.addItem(Choice("放大", "=") { current()?.zoom(1) }.when(hasReading))
+        view.addItem(Choice("缩小", "-") { current()?.zoom(-1) }.when(hasReading))
+        view.addItem(Choice("实际大小", "0") { current()?.zoom(0) }.when(hasReading))
         view.addItem(Choice("全屏", "f", [.control, .command]) { current()?.window.toggleFullScreen(nil) })
         let pdf = group("PDF")
         pdf.addItem(
-            Choice("文档侧栏", "s", [.command, .option]) { current()?.active?.visiblePDF?.toggleNavigator() }.when(
+            Choice("文档侧栏", "s", [.command, .option]) { reading()?.visiblePDF?.toggleNavigator() }.when(
                 showsPDF))
         pdf.addItem(
-            Choice("缩略图", "l", [.command, .option]) { current()?.active?.visiblePDF?.toggleThumbs() }.when(
+            Choice("缩略图", "l", [.command, .option]) { reading()?.visiblePDF?.toggleThumbs() }.when(
                 showsPDF))
         pdf.addItem(
-            Choice("前往页面…", "g", [.command, .option]) { current()?.active?.visiblePDF?.pickPage() }.when(
+            Choice("前往页面…", "g", [.command, .option]) { reading()?.visiblePDF?.pickPage() }.when(
                 showsPDF))
-        pdf.addItem(Choice("添加或移除书签", "d") { current()?.active?.visiblePDF?.toggleBookmark() }.when(showsPDF))
+        pdf.addItem(Choice("添加或移除书签", "d") { reading()?.visiblePDF?.toggleBookmark() }.when(showsPDF))
         pdf.addItem(
-            Choice("书签列表") { current()?.active?.visiblePDF?.setNavigator(true, mode: .bookmarks) }.when(
-                showsPDF))
-        pdf.addItem(
-            Choice("适合宽度", "1", [.command, .option]) { current()?.active?.visiblePDF?.fit("width") }.when(
+            Choice("书签列表") { reading()?.visiblePDF?.setNavigator(true, mode: .bookmarks) }.when(
                 showsPDF))
         pdf.addItem(
-            Choice("整页显示", "0", [.command, .option]) { current()?.active?.visiblePDF?.fit("page") }.when(
+            Choice("适合宽度", "1", [.command, .option]) { reading()?.visiblePDF?.fit("width") }.when(
+                showsPDF))
+        pdf.addItem(
+            Choice("整页显示", "0", [.command, .option]) { reading()?.visiblePDF?.fit("page") }.when(
                 showsPDF))
         let standaloneStart = pdf.items.count
-        let organize = Choice("组织页面") { current()?.active?.reader?.toggleOrganizer() }.when(isPDF)
+        let organize = Choice("组织页面") { reading()?.reader?.toggleOrganizer() }.when(isPDF)
         pdf.addItem(organize)
         pdf.addItem(.separator())
         pdf.addItem(
-            Choice("返回上一阅读位置", "[") { current()?.active?.reader?.goBack() }.when {
-                guard let r = current()?.active?.reader, r.organizer == nil else { return false }
+            Choice("返回上一阅读位置", "[") { reading()?.reader?.goBack() }.when {
+                guard let r = reading()?.reader, r.organizer == nil else { return false }
                 return r.canGoBack
             })
         pdf.addItem(
-            Choice("前往下一阅读位置", "]") { current()?.active?.reader?.goForward() }.when {
-                guard let r = current()?.active?.reader, r.organizer == nil else { return false }
+            Choice("前往下一阅读位置", "]") { reading()?.reader?.goForward() }.when {
+                guard let r = reading()?.reader, r.organizer == nil else { return false }
                 return r.canGoForward
             })
         pdf.addItem(.separator())
         pdf.addItem(
-            Choice("编辑PDF", "e") { current()?.active?.reader?.toggleEditing() }.when {
-                isPDF() && current()?.active?.reader?.organizer == nil
+            Choice("编辑PDF", "e") { reading()?.reader?.toggleEditing() }.when {
+                isPDF() && reading()?.reader?.organizer == nil
             })
         pdf.addItem(
-            Choice("高亮选中内容", "h", [.command, .shift]) { current()?.active?.reader?.highlight() }.when {
-                guard let r = current()?.active?.reader, r.organizer == nil else { return false }
+            Choice("高亮选中内容", "h", [.command, .shift]) { reading()?.reader?.highlight() }.when {
+                guard let r = reading()?.reader, r.organizer == nil else { return false }
                 return r.pdf.currentSelection != nil
             })
         let standalone = Array(pdf.items.dropFirst(standaloneStart))
@@ -318,33 +383,40 @@ final class App: NSObject, NSApplicationDelegate {
             })
         window.addItem(
             Choice("移至新窗口") {
-                if let d = current(), let doc = d.active { d.onDetachToNewWindow?(doc) }
+                if let d = current(), let doc = d.readingDocument { d.onDetachToNewWindow?(doc) }
             }.when {
-                current()?.active != nil
+                current()?.readingDocument != nil
                     && (current()?.tabs.count ?? 0) > 1
             })
         window.addItem(
             Choice("下一标签页", "]", [.command, .shift]) { current()?.cycle(1) }.when {
-                (current()?.tabs.count ?? 0) > 1 || current()?.right != nil
+                current()?.showingHome == false
+                    && ((current()?.tabs.count ?? 0) > 1 || current()?.right != nil)
             })
         window.addItem(
             Choice("上一标签页", "[", [.command, .shift]) { current()?.cycle(-1) }.when {
-                (current()?.tabs.count ?? 0) > 1 || current()?.right != nil
+                current()?.showingHome == false
+                    && ((current()?.tabs.count ?? 0) > 1 || current()?.right != nil)
             })
         let help = group("帮助")
         NSApp.helpMenu = help
         let formats = Array(edit.items.dropFirst(markdownStart))
         refreshCommands = {
             let d = current()
-            let kind = d?.active?.kind
+            let kind = d?.readingDocument?.kind
+            let canReturn = d?.showingHome == true && d?.tabs.isEmpty == false
+            close.title = canReturn ? "关闭主页" : (d?.readingDocument == nil ? "关闭窗口" : "关闭文档")
+            home.title = canReturn ? "返回" : "主页"
+            homeAction.title = canReturn ? "返回当前阅读" : "回到主页"
+            homeAction.image = systemIcon(canReturn ? "arrow.uturn.backward" : "house", 14)
             closeSpace.isHidden = d?.workspace == nil
             closeSpace.title = "关闭工作空间“" + (d?.workspace?.file.stem ?? "") + "”"
             saveSpace.title =
                 d?.workspace == nil
                 ? "保存工作空间…" : (d?.workspace?.paused == true ? "自动保存已暂停 · 另存工作空间…" : "工作空间另存为…")
             split.title = d?.right == nil ? "拆分文档" : "合并所有分栏"
-            organize.title = d?.active?.reader?.organizer == nil ? "组织页面" : "返回阅读"
-            pdf.supermenu?.items.first(where: { $0.submenu === pdf })?.isHidden = d?.active?.visiblePDF == nil
+            organize.title = d?.readingDocument?.reader?.organizer == nil ? "组织页面" : "返回阅读"
+            pdf.supermenu?.items.first(where: { $0.submenu === pdf })?.isHidden = d?.readingDocument?.visiblePDF == nil
             standalone.forEach { $0.isHidden = kind != "pdf" }
             build.isHidden = kind != "tex"
             projectFiles.isHidden = d?.folder == nil && kind != "tex"

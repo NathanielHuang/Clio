@@ -154,7 +154,7 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
     func selection(_ action: CropAction) {
         editor?.web.evaluateJavaScript("window.clio.selectionInfo()") { [weak self] value, _ in
             guard let self, let d = self.document else { return }
-            guard let info = value as? [String: Any], let rect = Self.rect(info),
+            guard let info = value as? [String: Any],
                 let text = info["text"] as? String, let line = info["line"] as? Int
             else {
                 if action == .note { d.desk?.openNotes(d, "", 0) } else { self.toggleCrop() }
@@ -166,7 +166,7 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
             } else if action == .note {
                 guard d.file != nil || d.save() else { return }
                 d.desk?.openNotes(d, text, max(0, line - 1))
-            } else {
+            } else if let rect = Self.rect(info) {
                 self.snapshot(rect.insetBy(dx: -2, dy: -2), action)
             }
         }

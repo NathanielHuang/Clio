@@ -1,5 +1,6 @@
 import {closeSearchPanel,findNext,findPrevious,getSearchQuery,replaceAll,replaceNext,
         SearchQuery,setSearchQuery} from '@codemirror/search'
+import {revealDetails} from './markdown.js'
 
 function controls(title, step, close) {
   const bar = document.querySelector('#finder').content.firstElementChild.cloneNode(true)
@@ -113,6 +114,7 @@ export function previewFinder(container,article) {
       (active+1)+' / '+(hits.length>=5000?'5000+':hits.length) : '无结果'
     const range=hits[active]
     if(!range) return
+    if(scroll) revealDetails(range.startContainer.parentElement)
     if(native) CSS.highlights.set('clio-current',new Highlight(range))
     else {
       const selection=getSelection()
@@ -156,7 +158,7 @@ export function previewFinder(container,article) {
     }
     while((node=walker.nextNode()) && hits.length<5000) {
       if(!node.length || node.parentElement.closest('.katex-mathml,script,style')) continue
-      const parent=node.parentElement.closest('p,h1,h2,h3,h4,h5,h6,li,td,th,pre,blockquote,[data-line]')
+      const parent=node.parentElement.closest('p,h1,h2,h3,h4,h5,h6,li,td,th,pre,blockquote,summary,[data-line]')
       if(parent!==block) { collect();block=parent }
       parts.push({node,from:content.length,end:content.length+node.length})
       content+=node.data

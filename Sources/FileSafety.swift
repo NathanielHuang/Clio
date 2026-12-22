@@ -75,6 +75,15 @@ struct InlineRecovery: Codable {
 }
 
 enum FileSafety {
+    // Foundation can resolve /private/tmp to /tmp. Files and the bundle
+    // can arrive with either spelling, including during a test or preview.
+    private static let bundlePrefix = Bundle.main.bundleURL.path + "/"
+    private static let resolvedPrefix = Bundle.main.bundleURL.normalized.path + "/"
+    static func isBundled(_ url: URL) -> Bool {
+        let path = url.path
+        return path.hasPrefix(bundlePrefix) || path.hasPrefix(resolvedPrefix)
+    }
+
     static func validateExport(_ options: PDFExportOptions, for document: PDFDocument, bytes: Data) throws {
         guard options.format == .pdf || document.allowsCopying else { throw TeXFailure("文档限制复制。") }
         guard !document.isEncrypted || options.format == .pdf && options.quality == .original
@@ -117,7 +126,7 @@ enum FileSafety {
         if fm.fileExists(atPath: target.path),
             (try target.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile != true
         { throw TeXFailure("请选择文件名，保留已有的文件夹。") }
-        guard target.isFileURL, !target.path.hasPrefix(Bundle.main.bundleURL.normalized.path + "/"),
+        guard target.isFileURL, !isBundled(target),
             !target.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") })
         else { throw TeXFailure("请选择应用外的保存位置。") }
         if opened.contains(where: { d in

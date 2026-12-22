@@ -28,7 +28,10 @@ body,main {height:100vh;margin:0;overflow:hidden}
 main {display:flex}
 #editor,#previewDock {flex:1;min-width:0;height:100%;container-type:inline-size}
 #previewDock {display:flex;flex-direction:column}
-#preview {position:relative;flex:1;overflow:auto;overscroll-behavior-x:contain;outline:0}
+#preview {
+  position:relative;flex:1;overflow:auto;overscroll-behavior-x:contain;outline:0;
+  padding-inline:clamp(27px,4.5cqi,54px);container-type:size
+}
 #drag {
   flex:0 0 3px;
   width:3px;
@@ -57,8 +60,8 @@ main {display:flex}
   background:light-dark(#776f8e,#a99fc1)
 }
 @media (prefers-reduced-motion:reduce){#drag::before{transition:none}}
+body:is(.resizing,.measuring),body:is(.resizing,.measuring) * {cursor:col-resize!important}
 body.resizing,body.resizing * {
-  cursor:col-resize!important;
   user-select:none!important;
   -webkit-user-select:none!important
 }
@@ -198,9 +201,42 @@ main[data-kind="md"] .cm-content {padding:clamp(18px,5cqi,38px) max(4cqi,calc((1
 .find-options button[aria-pressed="true"],.find-options button[aria-expanded="true"] {color:var(--link);background:var(--selected)}
 
 /* Reading */
+article,#readingEdges {max-width:var(--reading-width,none);margin-inline:auto}
+#readingEdges {position:sticky;top:0;height:0;z-index:2;pointer-events:none;-webkit-user-select:none;user-select:none}
+#readingEdges::before {
+  content:"";position:absolute;inset-inline:-8px;top:12px;height:calc(100cqh - 24px);
+  border-inline:1px solid var(--link);opacity:0
+}
+#readingHandle {
+  position:absolute;left:calc(100% + 1px);top:0;width:14px;height:100cqh;
+  pointer-events:auto;cursor:col-resize;touch-action:none;outline:0
+}
+#readingHandle::after {
+  content:"";position:absolute;top:calc(50% - 16px);left:5px;width:3px;height:32px;
+  background:var(--link);border-radius:2px;opacity:0
+}
+:where(#preview:hover) #readingHandle::after {opacity:.15}
+@media (prefers-reduced-motion:no-preference) {
+  #readingEdges::before,#readingHandle::after {transition:opacity 120ms ease-out}
+}
+#readingHandle:is(:hover,:focus-visible)::after,body.measuring #readingHandle::after {opacity:.65}
+#readingEdges:is(:hover,:focus-within)::before,body.measuring #readingEdges::before {opacity:.21}
+#preview ::selection,#preview::selection {background:transparent}
+#selectionLayer {
+  display:none;position:absolute;top:0;left:0;z-index:0;overflow:hidden;
+  pointer-events:none;-webkit-user-select:none;user-select:none;
+  transform:translateZ(0)
+}
+#selectionLayer i {
+  position:absolute;display:block;border-radius:2px;
+  background:var(--selected)
+}
+body.clio-capture #readingEdges,body.clio-capture #selectionLayer {visibility:hidden}
 article {
-  max-width:810px;margin-inline:auto;
-  padding:clamp(20px,5cqi,42px) clamp(17px,6.5cqi,52px) 38vh;
+  /* Keep WebKit's native selection between lines and paragraphs inside the reading column. */
+  position:relative;
+  z-index:1;
+  padding-block:clamp(20px,5cqi,42px) 38vh;
   font:calc(16px * var(--preview-zoom,1))/1.85 var(--body-font);
   letter-spacing:.004em;
   line-break:strict;
@@ -232,11 +268,29 @@ blockquote {margin:1em 0;color:var(--quiet);padding:0 0 0 .93em;border-left:2.5p
 blockquote>:first-child {margin-top:0}
 blockquote>:last-child {margin-bottom:0}
 hr {border:0;border-top:1px solid var(--line);margin:1.8em 0}
+details {margin-block:1em}
+summary {
+  display:block;position:relative;list-style:none;cursor:pointer;
+  padding:.58em .85em .58em 2em;border-radius:7px;
+  background:var(--wash);color:var(--link);
+  font-size:.94em;line-height:1.65;font-weight:500
+}
+summary::-webkit-details-marker {display:none}
+summary::before {
+  content:"";position:absolute;left:.78em;top:1.17em;
+  width:.4em;height:.4em;border:solid currentColor;border-width:0 1.5px 1.5px 0;
+  transform:rotate(-45deg)
+}
+details[open]>summary::before {transform:translate(.1em,-.08em) rotate(45deg)}
+summary:hover {background:color-mix(in srgb,var(--link) 9%,transparent)}
+summary:focus-visible {outline:2px solid var(--link);outline-offset:2px}
 @media screen {
-  article>table {display:block;overflow-x:auto;overscroll-behavior-x:contain}
-  article>table th {white-space:nowrap}
-  article>table td {min-width:5em}
-  article>table tr:nth-child(even) {background:var(--wash)}
+  article table {display:block;overflow-x:auto;overscroll-behavior-x:contain}
+  article table th,article table td code {white-space:nowrap}
+  article table td {min-width:5em;overflow-wrap:break-word}
+  article table:has(th:nth-child(5)) {font-size:.88em}
+  article table:has(th:nth-child(5)) td {min-width:6.55em;padding-inline:.55em}
+  article table tr:nth-child(even) {background:var(--wash)}
   article h1,article h2 {font-family:"New York","Songti SC",serif}
   article img {border-radius:3px}
 }
@@ -247,13 +301,13 @@ td:first-child,th:first-child {padding-left:.65em}
 td:last-child,th:last-child {padding-right:.65em}
 code,pre {font:.9em/1.65 var(--source-font);border-radius:5px}
 code {background:var(--wash);color:var(--math);padding:.12em .25em}
-pre {background:var(--source);border:1px solid var(--fine);padding:14px 16px;overflow:auto}
+pre {background:light-dark(#48685806,#b1cebf07);border:1px solid var(--fine);padding:14px 16px;overflow:auto}
 pre code {font:inherit;background:none;padding:0;color:inherit}
 article .katex-display {overflow-x:auto;overflow-y:hidden;padding-block:5px;margin:.9em 0}
-article .katex {font-size:1.1em}
+article .katex {font-size:1.1em;letter-spacing:normal}
 article td .katex {white-space:normal}
 @container (max-width:425px) {
-  article {font-size:calc(15px * var(--preview-zoom,1));line-height:1.77;padding:20px 19px 31vh}
+  article {font-size:calc(15px * var(--preview-zoom,1));line-height:1.77;padding-block:20px 31vh}
   h1 {font-size:1.58em}
   h2 {font-size:1.23em}
   th,td {padding:.51em .35em}
@@ -268,13 +322,19 @@ article td .katex {white-space:normal}
 }
 @media print {
   :root {color-scheme:light}
-  #editor,#drag,.finder {display:none!important}
+  #editor,#drag,#readingEdges,#selectionLayer,.finder {display:none!important}
   body,main,#preview,#previewDock {display:block!important;overflow:visible;height:auto;container-type:normal}
+  #preview {padding:0}
   article {padding:0;font-size:11pt;max-width:none}
   article:empty:before {content:none}
   article .katex-display,pre {overflow:visible}
-  h1,h2,h3,h4,h5,h6 {break-after:avoid}
-  tr,pre,img,blockquote,.katex-display {break-inside:avoid}
+  h1,h2,h3,h4,h5,h6,summary {break-after:avoid}
+  summary {padding:0;background:none;font-weight:600}
+  summary::before {display:none}
+  table:has(th:nth-child(5)) {font-size:8.5pt;line-height:1.4}
+  th,td {padding:.42em .35em;overflow-wrap:break-word}
+  table:has(th:nth-child(5)):not(:has(th:nth-child(9))) :is(th,td) {min-width:5.9em}
+  tr,td,pre,img,blockquote,.katex-display {break-inside:avoid}
   pre {white-space:pre-wrap}
   ::highlight(clio-hits),::highlight(clio-current) {background:transparent}
 }

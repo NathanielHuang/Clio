@@ -7,17 +7,18 @@ import {search,openSearchPanel,closeSearchPanel,findNext,findPrevious,searchKeym
 import {ink,texLanguage,sourceMarkdown,fileLanguage} from './syntax.js'
 import {autocompletion} from '@codemirror/autocomplete'
 import {sourcePanel,previewFinder} from './find.js'
-import {renderArticle} from './markdown.js'
+import {renderArticle,revealDetails} from './markdown.js'
 import {scrollMap} from './scroll.js'
 import {texCompletionSource,definition} from './texComplete.js'
 import 'katex/dist/katex.min.css'
 
 const send=(type,args={})=>window.webkit.messageHandlers.clio.postMessage({type,...args})
 const el=id=>document.getElementById(id)
-const preview=el('preview'), article=preview.firstElementChild, main=document.querySelector('main')
+const preview=el('preview'), selectionLayer=el('selectionLayer'), article=preview.querySelector('article'), main=document.querySelector('main')
 const finder=previewFinder(preview,article)
 let session=0, revision=0, fileExtension=''
-let view, kind, linked=true, active='source', paintQueued=false, frame, previous, dirtyPreview=false, anchors=[]
+let view, kind, linked=true, active='source', paintQueued=false, frame, previous, dirtyPreview=false
+let anchors=[], sourceAnchors=[]
 let suppress={source:null,preview:null}, syncTimer, queued, curve, tex
 let texIdx={labels:[],cites:[]}, diskRestoreTicket=0
 
@@ -63,15 +64,87 @@ function focusPreview() {
 }
 
 // Explicit jump from the cursor to the closest preceding Markdown block.
-function anchorIndex(predicate) {
-  let a=0,b=anchors.length
+function anchorIndex(predicate,list=anchors) {
+  let a=0,b=list.length
   while(a<b) {
     const i=(a+b)>>1
-    if(predicate(anchors[i])) a=i+1
+    if(predicate(list[i])) a=i+1
     else b=i
   }
   return a
 }
+function locateLine(n) {
+  if(dirtyPreview) paint()
+  const index=anchorIndex(a=>a.line<=n,sourceAnchors)
+  locate(sourceAnchors[Math.max(0,index-1)]?.node)
+}
+// Hidden rows have zero client rects. They are valid jump destinations, but
+// must not participate in scrolling, screenshot anchors or hit testing.
+function inClosedDetails(el) {
+  if(!el) return false
+  const summary=el.closest('summary')
+  if(summary) return !!summary.parentElement?.parentElement?.closest('details:not([open])')
+  return !!el.closest('details:not([open])')
+}
+// Move a folded endpoint to the nearest selected text that is still
+// readable. Keep the original direction and never extend the selection.
+function trimFoldedSelection(details) {
+  const sel=getSelection(), range=previewRange()
+  if(!range || !range.intersectsNode(details)) return
+  const hidden=node=>inClosedDetails(node.nodeType===1 ? node : node.parentElement)
+  const start=range.startContainer, end=range.endContainer
+  const trimStart=hidden(start), trimEnd=hidden(end)
+  if(!trimStart && !trimEnd) return
+  const walker=document.createTreeWalker(article,NodeFilter.SHOW_TEXT)
+  function nextVisible(from,forward) {
+    // Step over the newly hidden body in one go. In reverse the summary
+    // itself may still be part of the selection.
+    if(details.contains(from)) {
+      if(forward) {
+        from=details
+        while(from.lastChild) from=from.lastChild
+      } else from=details.firstElementChild?.nextSibling||from
+    }
+    walker.currentNode=from
+    let t
+    while((t=forward ? walker.nextNode() : walker.previousNode())) {
+      if(!range.intersectsNode(t)) break
+      if(!hidden(t) && t.data.trim() && !t.parentElement.closest('.katex-mathml'))return t
+    }
+  }
+  const first=trimStart ? nextVisible(start,true) : start
+  const last=trimEnd ? nextVisible(end,false) : end
+  if(!first || !last) { sel.removeAllRanges(); return }
+  const a=trimStart ? 0 : range.startOffset, b=trimEnd ? last.length : range.endOffset
+  if(sel.anchorNode===start && sel.anchorOffset===range.startOffset)
+    sel.setBaseAndExtent(first,a,last,b)
+  else sel.setBaseAndExtent(last,b,first,a)
+}
+function refreshAnchors() {
+  curve=null
+  anchors=article.querySelector('details:not([open])')
+    ? sourceAnchors.filter(a=>!a.node.parentElement.closest('details:not([open])'))
+    : sourceAnchors
+}
+article.addEventListener('toggle',e=>{
+  refreshAnchors()
+  if(e.target.matches('details:not([open])')) trimFoldedSelection(e.target)
+  hideTools()
+  scheduleSelectionPaint()
+},true)
+
+// The PDF should contain the complete notes, regardless of reading state.
+let printClosed
+window.addEventListener('beforeprint',()=>{
+  if(kind!=='md' || printClosed) return
+  printClosed=article.querySelectorAll('details:not([open])')
+  for(const node of printClosed) node.open=true
+})
+window.addEventListener('afterprint',()=>{
+  if(!printClosed) return
+  for(const node of printClosed) node.open=false
+  printClosed=null
+})
 // Source and preview share one continuous coordinate system. Cache expensive
 // layout reads until wrapping, content or viewport dimensions change.
 function mapping(src,srcMax,outMax) {
@@ -199,17 +272,18 @@ painter.port1.onmessage=()=>{
 }
 function paint() {
   if(kind!=='md' || !dirtyPreview)return
-  curve=null
   const y=preview.scrollTop
   previous=renderArticle(article,view.state.doc.toString(),previous)
   dirtyPreview=false
-  anchors=[]
+  sourceAnchors=[]
   for(const node of article.querySelectorAll('[data-line]')) {
     const n=Number(node.dataset.line)
-    if(n>0 && n> (anchors.at(-1)?.line||0)) anchors.push({line:n,node})
+    if(n>0 && n>(sourceAnchors.at(-1)?.line||0)) sourceAnchors.push({line:n,node})
   }
+  refreshAnchors()
   preview.scrollTop=y
   finder.update()
+  paintSelection()
   if(active==='source' && main.dataset.mode==='1') requestSync('source',true)
 }
 function notify(v,changes) {
@@ -240,6 +314,7 @@ function create(text,k,mode,token=0,extension='') {
   view?.destroy()
   kind=k
   finder.close()
+  clearSelectionLayer()
   active=mode===2?'preview':'source'
   curve=null
   tex=null
@@ -336,7 +411,9 @@ function locate(p) {
   if(!p) return
   resetSync()
   silence('preview',360)
-  p.scrollIntoView({block:'center'})
+  if(p.matches('details')) p=p.firstElementChild
+  revealDetails(p)
+  p.scrollIntoView({block:'center',inline:'nearest'})
   if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
     p.animate([{backgroundColor:'var(--selected)'},{backgroundColor:'transparent'}],{duration:720})
 }
@@ -350,7 +427,11 @@ function toggleMode(n) {
   if(n===2) active='preview'
   if(n===0) {
     active='source'
-  } else if(dirtyPreview && !view.composing) paint()
+    clearSelectionLayer()
+  } else {
+    if(dirtyPreview && !view.composing) paint()
+    scheduleSelectionPaint()
+  }
   view.requestMeasure()
   if(!linked||n!==1) {
     if(old==='0'&&n!==0)preview.scrollTop=lastPreview
@@ -380,6 +461,7 @@ function setZoom(pane,value) {
   main.style.setProperty(pane==='preview'?'--preview-zoom':'--source-zoom',String(value))
   curve=null
   view?.requestMeasure()
+  if(pane==='preview') scheduleSelectionPaint()
   if(linked && main.dataset.mode==='1') requestSync(active,true)
 }
 function bindPinch(node,pane) {
@@ -395,7 +477,7 @@ bindPinch(preview,'preview')
 bindScroller(preview,'preview')
 el('editor').addEventListener('focusin',()=>focusPane('source'))
 el('previewDock').addEventListener('focusin',()=>focusPane('preview'))
-preview.addEventListener('load',()=>{curve=null;if(active==='source')requestSync('source')},true)
+preview.addEventListener('load',()=>{curve=null;scheduleSelectionPaint();if(active==='source')requestSync('source')},true)
 preview.addEventListener('click',e=>{
   const link=e.target.closest('a')
   if(link) {
@@ -408,12 +490,13 @@ preview.addEventListener('click',e=>{
   }
   const node=e.target.closest('[data-line]')
   if(node && e.metaKey) {
+    if(node.matches('summary')) e.preventDefault()
     if(main.dataset.mode==='2') send('source',{line:Number(node.dataset.line)})
     else jump(+node.dataset.line)
   }
 })
 preview.addEventListener('dblclick',e=>{
-  if(e.button || e.metaKey || e.target.closest('a'))return
+  if(e.button || e.metaKey || e.target.closest('a,summary'))return
   const formula=formulaSource(e.target)
   if(formula){e.preventDefault();window.getSelection()?.removeAllRanges();send('formula',{text:formula});return}
   const target=e.target.closest('[data-line]')
@@ -455,6 +538,71 @@ drag.onkeydown=e=>{
   }
 }
 
+// The saved width is a preference in CSS pixels. CSS clamps it to the pane
+// while the user is working in a narrower split. Zero means fit the pane.
+const edges=el('readingEdges'), handle=el('readingHandle')
+let readingWidth=0, resizingText=null
+function availableWidth() {
+  return Math.max(0,Math.floor(preview.clientWidth-2*parseFloat(getComputedStyle(preview).paddingLeft)))
+}
+function setReadingWidth(width) {
+  readingWidth=width
+  if(width) preview.style.setProperty('--reading-width',width+'px')
+  else preview.style.removeProperty('--reading-width')
+  curve=null
+}
+function resizeText(width) {
+  if(width===readingWidth) return
+  hideTools()
+  resetSync()
+  const y=preview.getBoundingClientRect().top+preview.clientHeight*.24
+  const node=anchors[Math.max(0,anchorIndex(a=>a.node.getBoundingClientRect().top<=y)-1)]?.node
+  const top=node?.getBoundingClientRect().top
+  setReadingWidth(width)
+  if(node && preview.scrollTop>0) preview.scrollTop+=node.getBoundingClientRect().top-top
+  silence('preview',200,preview.scrollTop)
+  viewChanged()
+  scheduleSelectionPaint()
+}
+function resizeBy(initial,delta) {
+  const available=availableWidth()
+  const width=Math.max(160,Math.round(initial+delta))
+  resizeText(width>=available-1 ? 0 : width)
+}
+handle.onpointerdown=e=>{
+  if(e.button!==0 || resizingText) return
+  e.preventDefault()
+  handle.setPointerCapture(e.pointerId)
+  resizingText={x:e.clientX,width:article.clientWidth}
+  document.body.classList.add('measuring')
+}
+handle.onpointermove=e=>{
+  if(resizingText && handle.hasPointerCapture(e.pointerId))
+    resizeBy(resizingText.width,2*(e.clientX-resizingText.x))
+}
+handle.onlostpointercapture=()=>{
+  resizingText=null
+  document.body.classList.remove('measuring')
+  sendView()
+}
+handle.ondblclick=()=>{resizeText(0);sendView()}
+handle.onkeydown=e=>{
+  if(e.key==='ArrowLeft' || e.key==='ArrowRight')
+    resizeBy(article.clientWidth,(e.key==='ArrowLeft'?-1:1)*(e.shiftKey?80:16))
+  else if(e.key==='Enter' || e.key==='Home') resizeText(0)
+  else return
+  e.preventDefault()
+}
+const edgeObserver=new ResizeObserver(()=>{
+  const max=availableWidth(), width=edges.clientWidth
+  if(!max || !width) return
+  handle.setAttribute('aria-valuenow',Math.min(100,Math.round(width/max*100)))
+  handle.setAttribute('aria-valuetext',width<max ? width+'像素' : '铺满')
+  scheduleSelectionPaint()
+})
+edgeObserver.observe(edges)
+edgeObserver.observe(preview)
+
 function nextMatch(direction) {
   if(!finder.bar.hidden && active==='preview') finder.step(direction)
   else if(main.dataset.mode==='2'||active==='preview') finder.open()
@@ -468,8 +616,7 @@ function command(action) {
   case 'undo': undo(view);break
   case 'redo': redo(view);break
   case 'jump':
-    if(dirtyPreview) paint()
-    if(kind==='md') locate(anchors[Math.max(0,anchorIndex(a=>a.line<=cursorLine())-1)]?.node)
+    if(kind==='md') locateLine(cursorLine())
     else if(kind==='tex') send('jump',{line:cursorLine()})
     break
   case 'focus':focusSource();break
@@ -496,15 +643,16 @@ function sendView() {
   if(src.clientHeight)lastSource=src.scrollTop
   if(preview.clientHeight)lastPreview=preview.scrollTop
   lastCursor=view.state.selection.main.head
-  send('position',{session,cursor:lastCursor,source:lastSource,preview:lastPreview,
+  send('position',{session,cursor:lastCursor,source:lastSource,preview:lastPreview,readingWidth,
     split:parseFloat(main.style.getPropertyValue('--split'))||50})
 }
-function resumeView(cursor,sourceY,previewY,percent) {
+function resumeView(cursor,sourceY,previewY,percent,width=0) {
   lastSource=sourceY
   lastPreview=previewY
   lastCursor=Math.min(view.state.doc.length,Math.max(0,cursor))
   main.style.setProperty('--split',percent+'%')
   drag.setAttribute('aria-valuenow',Math.round(percent))
+  if(kind==='md') setReadingWidth(width)
   const current=view, ticket=++restoreSequence
   restoring=ticket
   clearTimeout(stateTimer)
@@ -538,34 +686,278 @@ function mdRect() {
   const r=preview.getBoundingClientRect()
   return {x:r.left,y:r.top,width:preview.clientWidth,height:preview.clientHeight}
 }
-function selectionInfo() {
+function previewRange() {
+  if(kind!=='md' || main.dataset.mode==='0')return null
   const sel=window.getSelection()
   if(!sel?.rangeCount || sel.isCollapsed || !article.contains(sel.anchorNode) || !article.contains(sel.focusNode))return null
-  const range=sel.getRangeAt(0),r=range.getBoundingClientRect()
+  return sel.getRangeAt(0)
+}
+// The toolbar, context menu and capture must use the same visible fragments.
+// A native Range also includes portions outside horizontally scrolled content.
+function visibleSelection(range,point) {
+  if(selectionFrame || range!==paintedRange) paintSelection()
+  const pr=preview.getBoundingClientRect()
+  let x=Infinity,y=Infinity,right=-Infinity,bottom=-Infinity,hit=!point
+  for(const node of selectionLayer.children) {
+    const r=node.getBoundingClientRect()
+    if(r.bottom<=pr.top || r.top>=pr.bottom)continue
+    if(point && point.clientX>=r.left-2 && point.clientX<=r.right+2 &&
+       point.clientY>=r.top-2 && point.clientY<=r.bottom+2)hit=true
+    x=Math.min(x,r.left); y=Math.min(y,Math.max(pr.top,r.top))
+    right=Math.max(right,r.right); bottom=Math.max(bottom,Math.min(pr.bottom,r.bottom))
+  }
+  return hit && right>x && bottom>y ? {x,y,width:right-x,height:bottom-y} : null
+}
+function selectionInfo(point) {
+  const range=previewRange()
+  if(!range)return null
+  const text=getSelection().toString()
+  if(!text)return null
+  const area=visibleSelection(range,point)
+  if(point && !area)return null
   const sc=range.startContainer
   const startEl=sc.nodeType===1 ? (sc.childNodes[range.startOffset]||sc) : sc.parentElement
-  const node=(startEl?.nodeType===1 ? startEl : startEl?.parentElement)?.closest('[data-line]')
-  return {text:sel.toString(),line:Number(node?.dataset.line)||lineAtPreview(r.top+1),x:r.left,y:r.top,width:r.width,height:r.height}
+  const node=(startEl.nodeType===1 ? startEl : startEl.parentElement)?.closest('[data-line]')
+  return {text,line:Number(node?.dataset.line)||lineAtPreview((area?.y??0)+1),...area}
 }
 function lineAtPreview(y) {
   const i=anchorIndex(a=>a.node.getBoundingClientRect().top<=y+2)
   return anchors[Math.max(0,i-1)]?.line||1
 }
 let selectionVisible=false, draggingPreview=false
+let selectionFrame=0, selectionClipped=false, selectionNested=false, paintedRange=null
+function hideSelectionLayer() {
+  if(selectionLayer.childNodes.length) selectionLayer.textContent=''
+  selectionLayer.style.display='none'
+}
+function clearSelectionLayer() {
+  if(selectionFrame) { cancelAnimationFrame(selectionFrame); selectionFrame=0 }
+  hideSelectionLayer()
+  paintedRange=null
+  selectionClipped=false
+  selectionNested=false
+}
+function scheduleSelectionPaint() {
+  if(selectionFrame) return
+  if(document.hidden) { paintSelection(); return }
+  selectionFrame=requestAnimationFrame(()=>{
+    selectionFrame=0
+    paintSelection()
+  })
+}
+function paintSelection() {
+  if(selectionFrame) { cancelAnimationFrame(selectionFrame); selectionFrame=0 }
+  const range=previewRange()
+  if(!range) { clearSelectionLayer(); return }
+  const pr=preview.getBoundingClientRect()
+  if(!pr.width || !pr.height) { clearSelectionLayer(); return }
+  paintedRange=range
+  const ox=preview.scrollLeft-pr.left, oy=preview.scrollTop-pr.top
+  const visTop=pr.top-pr.height, visBot=pr.bottom+pr.height
+  selectionClipped=false
+  selectionNested=false
+  const boxes=[], seenKatex=new Set(), sub=document.createRange()
+
+  const clips=new Map()
+  const pushBox=(rect,element,pad)=>{
+    if(rect.bottom<visTop || rect.top>visBot) { selectionClipped=true; return }
+    if(rect.width<=0.5 || rect.height<=0.5)return
+    let l=rect.left,t=rect.top-pad,r=rect.right,b=rect.bottom+pad
+    for(let p=element;p && p!==article;p=p.parentElement) {
+      if(!p.matches('pre,table,.katex-display')) continue
+      selectionNested=true
+      if(!clips.has(p))clips.set(p,p.getBoundingClientRect())
+      const cr=clips.get(p)
+      l=Math.max(l,cr.left); t=Math.max(t,cr.top)
+      r=Math.min(r,cr.right); b=Math.min(b,cr.bottom)
+      if(r-l<=0.5 || b-t<=0.5) return
+    }
+    boxes.push({l,t,r,b,cell:element.closest('td,th')})
+  }
+  const collectLines=element=>{
+    for(const rect of sub.getClientRects()) {
+      if(rect.top>visBot) { selectionClipped=true; break }
+      pushBox(rect,element,Math.min(2.5,Math.max(1,rect.height*0.11)))
+    }
+  }
+  const collectTextNode=node=>{
+    if(!node.length || !range.intersectsNode(node)) return
+    const s=node===range.startContainer ? range.startOffset : 0
+    const e=node===range.endContainer ? range.endOffset : node.length
+    if(s>=e) return
+    const p=node.parentElement
+    if(!p || p.closest('.katex-mathml') || inClosedDetails(p)) return
+    const k=p.closest('.katex')
+    if(k) {
+      if(!seenKatex.has(k)) {
+        seenKatex.add(k)
+        pushBox((k.querySelector('.katex-html')||k).getBoundingClientRect(),k,1.5)
+      }
+      return
+    }
+    sub.setStart(node,s)
+    sub.setEnd(node,e)
+    collectLines(p)
+  }
+  const collectContainer=root=>{
+    if(root.nodeType===1 && root.matches('details:not([open])')) {
+      const summary=root.firstElementChild
+      if(summary?.matches('summary')) collectContainer(summary)
+      return
+    }
+    if(root.matches('pre')) {
+      const rect=root.getBoundingClientRect()
+      if(rect.bottom<visTop || rect.top>visBot) { selectionClipped=true; return }
+      const code=root.querySelector('code')||root
+      sub.selectNodeContents(code)
+      if(code.contains(range.startContainer))sub.setStart(range.startContainer,range.startOffset)
+      if(code.contains(range.endContainer))sub.setEnd(range.endContainer,range.endOffset)
+      // Highlighted code is a flat sequence of spans interleaved with
+      // plain text. Bound the range by the tokens *outside* the viewport
+      // to retain whitespace without measuring thousands of offscreen spans.
+      const tokens=code.children
+      if(tokens.length>256 && rect.height>pr.height) {
+        const before=tokens[anchorIndex(t=>t.getBoundingClientRect().bottom<visTop,tokens)-1]
+        const after=tokens[anchorIndex(t=>t.getBoundingClientRect().top<=visBot,tokens)]
+        if(before && sub.comparePoint(before,0)>=0) {
+          selectionClipped=true
+          if(!sub.intersectsNode(before)) return
+          sub.setStart(before,0)
+        }
+        if(after && sub.comparePoint(after,0)<=0) {
+          selectionClipped=true
+          if(!sub.intersectsNode(after)) return
+          sub.setEnd(after,0)
+        }
+      }
+      collectLines(code)
+      return
+    }
+    // A code block in a disclosure, list or blockquote needs the same
+    // single range as one at the top level, even for a select-all.
+    if(root.querySelector('pre')) {
+      for(let node=root.firstChild;node;node=node.nextSibling) {
+        if(node.nodeType===3) collectTextNode(node)
+        else if(node.nodeType===1 && range.intersectsNode(node)) collectContainer(node)
+      }
+      return
+    }
+    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT)
+    let node
+    while((node=walker.nextNode())) collectTextNode(node)
+  }
+
+  const ancestor=range.commonAncestorContainer
+  if(ancestor===article) {
+    const children=article.children
+    const start=anchorIndex(c=>c.getBoundingClientRect().bottom<visTop,children)
+    const end=anchorIndex(c=>c.getBoundingClientRect().top<=visBot,children)
+    selectionClipped=(start>0 && range.intersectsNode(children[start-1])) ||
+      (end<children.length && range.intersectsNode(children[end]))
+    for(let i=start;i<end;i++) {
+      const child=children[i]
+      if(range.intersectsNode(child)) collectContainer(child)
+    }
+  } else if(ancestor.nodeType===3) collectTextNode(ancestor)
+  else collectContainer(ancestor.closest('pre')||ancestor)
+
+  boxes.sort((a,b)=>(a.t+a.b)/2-(b.t+b.b)/2)
+  const rows=[], lastRow=new Map()
+  for(const box of boxes) {
+    const target=lastRow.get(box.cell)
+    if(target && Math.min(target.b,box.b)-Math.max(target.t,box.t)>0.35*Math.min(target.b-target.t,box.b-box.t)) {
+      target.items.push(box)
+      target.t=Math.min(target.t,box.t)
+      target.b=Math.max(target.b,box.b)
+    } else {
+      const row={t:box.t,b:box.b,items:[box]}
+      lastRow.set(box.cell,row)
+      rows.push(row)
+    }
+  }
+
+  const merged=[]
+  for(const row of rows) {
+    row.items.sort((a,b)=>a.l-b.l)
+    let cur=null
+    for(const item of row.items) {
+      if(cur && item.l<=cur.r+12) {
+        cur.r=Math.max(cur.r,item.r)
+        cur.t=Math.min(cur.t,item.t)
+        cur.b=Math.max(cur.b,item.b)
+      } else {
+        cur={l:item.l,t:item.t,r:item.r,b:item.b}
+        merged.push(cur)
+      }
+    }
+  }
+
+  merged.sort((a,b)=>a.t-b.t || a.l-b.l)
+  for(let i=0;i<merged.length;i++) {
+    for(let j=i+1;j<merged.length;j++) {
+      const a=merged[i], b=merged[j]
+      if(b.t>=a.b) break
+      if(b.l<a.r && b.r>a.l) {
+        const mid=Math.max(a.t+1,Math.min(b.b-1,(a.b+b.t)/2))
+        a.b=mid
+        b.t=mid
+      }
+    }
+  }
+
+  // Scrolling a selection entirely out of view leaves the range and scroll
+  // tracking alive. Scrolling it back must repaint without a selectionchange.
+  if(!merged.length) {
+    if(ancestor===article)selectionClipped=true
+    hideSelectionLayer()
+    return
+  }
+  let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity
+  for(const b of merged) {
+    minX=Math.min(minX,b.l+ox); minY=Math.min(minY,b.t+oy)
+    maxX=Math.max(maxX,b.r+ox); maxY=Math.max(maxY,b.b+oy)
+  }
+  minX=Math.floor(minX); minY=Math.floor(minY)
+  maxX=Math.ceil(maxX); maxY=Math.ceil(maxY)
+  selectionLayer.style.left=minX+'px'
+  selectionLayer.style.top=minY+'px'
+  selectionLayer.style.width=(maxX-minX)+'px'
+  selectionLayer.style.height=(maxY-minY)+'px'
+  selectionLayer.style.display='block'
+  const frag=document.createDocumentFragment()
+  for(const b of merged) {
+    const node=document.createElement('i')
+    node.style.left=(b.l+ox-minX)+'px'
+    node.style.top=(b.t+oy-minY)+'px'
+    node.style.width=(b.r-b.l)+'px'
+    node.style.height=(b.b-b.t)+'px'
+    frag.appendChild(node)
+  }
+  selectionLayer.replaceChildren(frag)
+}
 function hideTools() {
   if(selectionVisible)send('previewSelection')
   selectionVisible=false
 }
-document.addEventListener('selectionchange',hideTools)
-preview.addEventListener('scroll',hideTools,{passive:true})
-preview.addEventListener('mousedown',event=>{ if(event.button===0) draggingPreview=true })
+document.addEventListener('selectionchange',()=>{
+  hideTools()
+  if(draggingPreview) scheduleSelectionPaint()
+  else paintSelection()
+})
+preview.addEventListener('scroll',e=>{
+  hideTools()
+  if((selectionNested && e.target!==preview) || (selectionClipped && e.target===preview))
+    scheduleSelectionPaint()
+},{capture:true,passive:true})
+article.addEventListener('mousedown',event=>{ if(event.button===0) draggingPreview=true })
 window.addEventListener('mouseup',event=>{
   const startedInPreview=draggingPreview
   draggingPreview=false
-  if(!startedInPreview && !preview.contains(event.target))return
+  if(!startedInPreview && !article.contains(event.target))return
   if(event.button!==0 || event.detail>1)return
   setTimeout(()=>{
-    const selection=selectionInfo()
+    const range=previewRange()
+    const selection=range && visibleSelection(range)
     if(!selection)return
     const {x,y,width,height}=selection
     send('previewSelection',{x,y,width,height})
@@ -597,12 +989,7 @@ article.addEventListener('contextmenu',e=>{
   const formula=formulaSource(e.target)
   const table=e.target.closest('table')
   const node=e.target.closest('img,pre,.katex,table')
-  let selected=selectionInfo()
-  if(selected) {
-    const rects=Array.from(window.getSelection().getRangeAt(0).getClientRects())
-    const inside=rects.some(b=>e.clientX>=b.left-2 && e.clientX<=b.right+2 && e.clientY>=b.top-2 && e.clientY<=b.bottom+2)
-    if(!inside) selected=null
-  }
+  const selected=selectionInfo(e)
   if(!node&&!selected)return
   e.preventDefault()
   const r=node?.getBoundingClientRect()
@@ -622,6 +1009,7 @@ article.addEventListener('contextmenu',e=>{
 })
 new ResizeObserver(()=>{
   hideTools()
+  scheduleSelectionPaint()
   if(kind==='md' && main.dataset.mode!=='0')send('previewBounds',mdRect())
 }).observe(preview)
 
@@ -679,11 +1067,7 @@ window.clio={
     await Promise.allSettled([...images.map(waitImage),document.fonts.ready])
     return images.filter(image=>!image.complete||image.naturalWidth===0).length
   },
-  locateLine(n) {
-    if(dirtyPreview) paint()
-    resetSync()
-    locate(anchors[Math.max(0,anchorIndex(a=>a.line<=n)-1)]?.node)
-  },
+  locateLine,
   create,jump,mode:toggleMode,nextMatch,command,texMap,texViewport,setZoom,
   setTitle(t){document.title=t||''},
   texIndex(data){texIdx=data||{labels:[],cites:[]}},

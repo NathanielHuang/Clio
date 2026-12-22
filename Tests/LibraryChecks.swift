@@ -130,6 +130,11 @@ import AppKit
             desk.recent.count == 4 && desk.recent.map(\.path).contains(tex.path),
             "same file name in a different directory stays separate")
         desk.forget(other)
+        let bundled = Bundle.main.resourceURL!.appendingPathComponent("Examples").appendingPathComponent(tex.name)
+        test(
+            desk.example(bundled) && desk.example(bundled.normalized) && !desk.example(other)
+                && FileSafety.isBundled(bundled) && FileSafety.isBundled(bundled.normalized),
+            "raw and resolved bundle paths identify the same sample and exclude namesakes")
         desk.remember(longName)
         desk.remember(md)
         home.reloadRows()
@@ -213,15 +218,81 @@ import AppKit
             desk.root.layoutSubtreeIfNeeded()
             return desk.header.first.subviews.flatMap { $0.subviews }.compactMap { $0 as? CloseButton }
         }
+        let menuItems = NSApp.mainMenu?.items ?? []
+        test(
+            menuItems.count >= 3 && menuItems[0].submenu?.title == "Clio"
+                && menuItems[1].submenu?.title == "主页" && menuItems[2].submenu?.title == "文件",
+            "main menu places 主页 between Clio and 文件")
         desk.add()
         desk.add("tex")
         test(desk.canFind, "Find stays available for open documents")
         let selected = desk.active
+        let docLights = desk.window.standardWindowButton(.closeButton)?.frame
+        desk.toggleHome()
+        let visitedHome = desk.split.arrangedSubviews.first as? LibraryView
+        let resumeButton = visitedHome?.subviews.compactMap { $0 as? NSButton }.first {
+            $0.title == "返回阅读"
+        }
+        test(
+            desk.showingHome && desk.tabs.count == 2 && visitedHome != nil && desk.header.isHidden
+                && !desk.canFind && resumeButton?.isHidden == false,
+            "Home preserves open tabs and shows 返回阅读")
+        test(
+            menuItems[1].submenu?.title == "返回",
+            "menu bar item switches from 主页 to 返回 on Home with open tabs")
+        test(
+            docLights != nil && desk.window.standardWindowButton(.closeButton)?.frame == docLights,
+            "window control buttons stay aligned when switching to Home")
+        resumeButton?.performClick(nil)
+        test(
+            !desk.showingHome && desk.tabs.count == 2 && !desk.header.isHidden && desk.canFind
+                && desk.active === selected && menuItems[1].submenu?.title == "主页",
+            "返回阅读 restores the active reading session and menu title")
+        desk.toggleHome()
+        test(desk.showingHome && menuItems[1].submenu?.title == "返回", "toggleHome enters Home from open documents")
+        desk.toggleHome()
+        test(!desk.showingHome && desk.active === selected && menuItems[1].submenu?.title == "主页", "toggleHome returns to reading from Home")
+        desk.showHome()
+        if let file = menuItems[2].submenu, let i = file.items.firstIndex(where: { $0.keyEquivalent == "w" }) {
+            test(file.items[i].title == "关闭主页", "Command-W labels the visible Home action")
+            file.performActionForItem(at: i)
+            test(
+                !desk.showingHome && desk.window.isVisible && desk.readingDocument === selected
+                    && desk.tabs.count == 2 && file.items[i].title == "关闭文档",
+                "Command-W leaves Home without closing any tabs")
+        } else { test(false, "Command-W menu item") }
+        if let source = desk.newWorkspaceWindow?() {
+            source.add("txt")
+            let incoming = source.active!, target = desk.group(of: selected)
+            desk.showHome()
+            let point = CGPoint(x: desk.root.bounds.maxX - 3, y: desk.root.bounds.midY)
+            let hit = desk.dropTarget(at: point, moving: incoming)
+            test(
+                hit?.group === target && hit?.side == nil && hit?.index == nil
+                    && desk.receive(incoming, in: hit?.group) && !desk.showingHome
+                    && desk.readingDocument === incoming && incoming.body.superview === desk.split
+                    && !source.window.isVisible && desk.tabs.count == 3 && desk.groups.count == 1,
+                "cross-window tab drop on Home reveals the tab without splitting hidden panes")
+            incoming.desk?.close(incoming)
+            desk.activate(selected!)
+        } else { test(false, "create window for Home tab drop") }
+        desk.toggleHome()
+        desk.activate(desk.tabs[0])
+        test(!desk.showingHome && desk.active === desk.tabs[0], "activating a tab exits Home")
+        desk.activate(selected!)
         test(tabButtons().count == 2, "both active and background tabs have close buttons")
         tabButtons().first?.performClick(nil)
         test(desk.tabs.count == 1 && desk.active === selected, "closing a background tab keeps the active one")
         tabButtons().first?.performClick(nil)
-        test(desk.tabs.isEmpty && desk.split.arrangedSubviews.first is LibraryView, "last tab closes to home")
+        let emptyHome = desk.split.arrangedSubviews.first as? LibraryView
+        let emptyResume = emptyHome?.subviews.compactMap { $0 as? NSButton }.first {
+            $0.title == "返回阅读"
+        }
+        test(
+            desk.tabs.isEmpty && emptyHome != nil && emptyResume?.isHidden == true
+                && menuItems[1].submenu?.title == "主页"
+                && docLights != nil && desk.window.standardWindowButton(.closeButton)?.frame == docLights,
+            "last tab closes to home without 返回阅读, restores 主页, and keeps window buttons aligned")
         done()
     }
 }

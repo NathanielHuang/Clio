@@ -14,7 +14,8 @@ func test(_ ok: Bool, _ name: String) {
     {
         UserDefaults.standard.set(hist.filter { !$0.contains("/.build/Checks/") }, forKey: "clioRecent")
     }
-    let qa = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(
+    // Use the same path spelling as opened documents even under /private/tmp.
+    let qa = URL(fileURLWithPath: fm.currentDirectoryPath).normalized.appendingPathComponent(
         ".build/Checks", isDirectory: true)
     try! fm.createDirectory(at: qa, withIntermediateDirectories: true)
     let group = ProcessInfo.processInfo.environment["CLIO_CHECK_GROUP"]

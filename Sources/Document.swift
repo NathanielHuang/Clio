@@ -34,7 +34,7 @@ final class Document {
     var savedText = "" { didSet { dirtyCheck = nil } }
     private var dirtyCheck: (version: UInt, dirty: Bool)?
     var bom = false, newline = "\n"
-    var sample: Bool { file?.path.hasPrefix(Bundle.main.bundleURL.path + "/") == true }
+    var sample: Bool { file.map(FileSafety.isBundled) ?? false }
     var visiblePDF: Reader? {
         if let reader { return reader }
         guard let editor, editor.kind == "tex", editor.mode != 0, let preview = editor.reader, !preview.isHidden

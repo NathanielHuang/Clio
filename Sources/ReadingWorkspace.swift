@@ -203,6 +203,7 @@ extension Desk {
     func closeWorkspace() {
         guard workspace != nil, allowClose() else { return }
         workspace = nil
+        showingHome = false
         for doc in tabs { removeClosedDocument(doc) }
         closeFolder()
         layout()
@@ -226,6 +227,7 @@ extension Desk {
     @discardableResult func openWorkspace(_ url: URL) -> Document? {
         let normalizedURL = url.normalized
         if let old = findWorkspace?(normalizedURL) {
+            old.leaveHome()
             old.window.makeKeyAndOrderFront(nil)
             return old.active
         }
@@ -387,7 +389,7 @@ extension Desk {
         tabs = next.leaves.flatMap(\.documents)
         active =
             resolved[state.active].flatMap { selected in visible.first { $0 === selected } } ?? visible.first
-        layout()
+        showReading()
         let desiredLinked = state.linked
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

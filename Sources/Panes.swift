@@ -416,7 +416,7 @@ extension Desk {
         let fork = PaneFork(target, TabGroup(doc), side, fraction: fraction)
         tree = tree?.replacing(target, with: .fork(fork))
         active = focusNew ? doc : target.selected
-        layout()
+        showReading()
         return true
     }
     func splitWith(_ doc: Document, side: SplitSide = .right) {

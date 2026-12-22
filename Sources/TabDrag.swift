@@ -11,12 +11,13 @@ struct TabDestination {
 extension Desk {
     func dropTarget(at p: CGPoint, moving doc: Document?) -> TabDestination? {
         guard root.bounds.contains(p) else { return nil }
-        guard let group = groups.first(where: { $0.frame.contains(p) }) else {
-            return tree == nil
-                ? TabDestination(
-                    desk: self, group: nil, index: nil, side: nil,
-                    highlight: root.bounds.insetBy(dx: 12, dy: 12)) : nil
+        if showingHome || tree == nil {
+            // Hidden panes still have their old frames. Home is one drop target.
+            return TabDestination(
+                desk: self, group: group(of: active), index: nil, side: nil,
+                highlight: root.bounds.insetBy(dx: 12, dy: 12))
         }
+        guard let group = groups.first(where: { $0.frame.contains(p) }) else { return nil }
         let rect = group.frame
         if p.y >= rect.maxY - WorkspaceHeader.height, let bar = header.bar(for: group.selected) {
             let (index, x) = bar.insertion(at: p.x - rect.minX, in: group)
@@ -80,7 +81,7 @@ extension Desk {
                 if original === self { removeTab(doc) }
                 insertTab(doc, in: group, at: index)
             }
-            layout()
+            showReading()
         }
         window.makeKeyAndOrderFront(nil)
         if original !== self && original.tabs.isEmpty { original.window.close() }

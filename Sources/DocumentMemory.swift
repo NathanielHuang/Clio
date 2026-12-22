@@ -6,6 +6,7 @@ struct EditorPosition: Codable {
     var source: CGFloat = 0
     var preview: CGFloat = 0
     var split: CGFloat = 50
+    var readingWidth: CGFloat?
     init() {}
     init?(_ info: [String: Any]) {
         guard let cursor = info["cursor"] as? Int, let a = info["source"] as? CGFloat,
@@ -16,6 +17,9 @@ struct EditorPosition: Codable {
         source = max(0, a)
         preview = max(0, b)
         split = min(95, max(5, p))
+        if let width = info["readingWidth"] as? CGFloat, width.isFinite, width > 0 {
+            readingWidth = width
+        }
     }
 }
 
@@ -164,7 +168,7 @@ extension Editor {
         guard ready, resumePosition else { return }
         resumePosition = false
         let p = position
-        js("resumeView(\(max(0,p.cursor)),\(p.source),\(p.preview),\(p.split))")
+        js("resumeView(\(max(0,p.cursor)),\(p.source),\(p.preview),\(p.split),\(p.readingWidth ?? 0))")
     }
     func revealLine(_ line: Int) {
         guard ready else {

@@ -54,6 +54,32 @@ assert.match(html('![Fig. 2](figs/example.png)'),/src="clio-asset:\/\/local\/fig
 assert.doesNotMatch(html('![external](https://example.org/p.png)\n\n<script>1</script>'),/<img|<script>/)
 assert.match(html('# 方法\n\n# 方法'),/id="clio-方法-1"/)
 
+const disclosure=[
+  '<details>','<summary>**出处**与 $x$</summary>','',
+  '| 编号 | 注释 |','| :--- | :--- |','| `ID-07` | *说明* |','',
+  '- [另见](./相邻章节.md)','','</details>'
+].join('\n')
+const sections=renderBlocks('## 正文\n\n'+disclosure+'\n## 下一节')
+assert.equal(sections.length,3)
+assert.match(sections[1],/^<details data-line="3">\s*<summary data-line="4"><strong>出处<\/strong>/)
+assert.equal(countMath(sections[1]),1)
+assert.match(sections[1],/<table data-line="6">[\s\S]*<tr data-line="8">[\s\S]*<em>说明<\/em>/)
+assert.match(sections[1],/<li data-line="10"><a href="\.\/%[0-9A-F%]+\.md">另见<\/a>/)
+assert.match(sections[1],/<\/details>$/)
+assert.match(sections[2],/data-line="13"/)
+const nested=html('<details open><summary>一</summary>\n'+disclosure+'\n</details>')
+assert.equal(nested.split('<details ').length,3)
+assert.match(nested,/^<details open=""/)
+assert.match(nested,/<\/details>\s*<\/details>$/)
+assert.doesNotMatch(html('~~~html\n'+disclosure+'\n~~~'),/<details|<summary/)
+assert.doesNotMatch(html('    <details>\n    </details>\n\n`<details>`'),/<details/)
+assert.doesNotMatch(html('<details>\n<summary>半行</summary>\n\n## 仍可见'),/<details/)
+assert.doesNotMatch(html('> <details>\n> 文字\n\n</details>'),/<details/)
+assert.doesNotMatch(html('<details onclick="go()">\n<summary>x</summary>\n</details>'),/<details/)
+assert.doesNotMatch(html('<details>\n<summary><img onerror=x> [x](javascript:x)</summary>\n<script>x</script>\n</details>'),
+  /<img|<script|href="javascript:/)
+assert.match(html('<details>\n~~~\n</details>\n~~~\n\n末尾\n</details>'),/&lt;\/details&gt;[\s\S]*末尾<\/p>\s*<\/details>$/)
+
 assert.match(html('[回跳](file:///a.pdf#page=2&rect=1.00,2.00,4.50,5.00)'),/page=2&amp;rect=1.00,2.00/)
 assert.equal(countMath(html('$$\nx=1\n\n+y\n$$')),1)
 const chapters=Array.from({length:1000},(_,i)=>'## 结果'+(i+1)+'\n\n章节文字。').join('\n\n')
@@ -67,6 +93,7 @@ console.log('Markdown正文、公式、代码、摘录、图片路径和千节�
 let prior=new Map()
 const content='## 方法\n\n- $x+1$\n- [引用][id]\n\n**重点**  https://example.org\n\n![例图](fig.png)\n\n## 方法'
 for(const s of [
+  disclosure, '\n\n'+disclosure, disclosure.replace('ID-07','ID-08'),disclosure.slice(0,-1),disclosure,
   content,content+'\n\n[id]: ./left.pdf',content+'\n\n[id]: ./right.pdf',
   content,content.replace('重点','结论'),'> 说明\n>\n> $$\n> a = b\n> $$\n\n'+content,
   '~~~js\n'+content, '~~~js\n'+content+'\n~~~',content,
