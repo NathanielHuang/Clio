@@ -71,7 +71,11 @@ final class Editor: NSView, NSSplitViewDelegate {
             }
         }
     }
-    var ready = false, mode = 1, linked = true, busy = false
+    var ready = false, linked = true, busy = false
+    private(set) var presentation: EditorPresentation
+    var mode: Int { presentation.layout.rawValue }
+    var isWriting: Bool { kind == "md" && presentation.isWriting }
+    var lastEditablePresentation: EditorPresentation?
     var live = false {
         didSet {
             if !live {
@@ -101,12 +105,23 @@ final class Editor: NSView, NSSplitViewDelegate {
     let texStage = TeXStage()
     private var texTreeFloats = false
     var preferredTreeWidth: CGFloat?
+    let mdStage = TeXStage()
+    private(set) var outlineVisible = false
+    private(set) var outlineFloats = false
+    var preferredOutlineWidth: CGFloat?
+    var markdownOutline: MarkdownOutline?
+    private(set) var cachedOutline = [OutlineItem]()
     private var indexTask: DispatchWorkItem?
     private var indexTicket = 0
     private lazy var completionIndex = TeXCompletions()
     private var lastTreeRoot: (folder: URL, main: URL)?
-    var modeBeforeComparison: Int?
-    var paneMode: Int?
+    var presentationBeforeComparison: EditorPresentation?
+    var modeBeforeComparison: Int? { presentationBeforeComparison?.layout.rawValue }
+    var panePresentation: EditorPresentation?
+    var paneMode: Int? {
+        get { panePresentation?.layout.rawValue }
+        set { panePresentation = newValue.flatMap(EditorLayout.init).map(EditorPresentation.layout) }
+    }
     var splitFraction: CGFloat = 0.5
     private var pendingDividerRestore = false
     private var pendingAdoptSession: Int?
@@ -117,7 +132,7 @@ final class Editor: NSView, NSSplitViewDelegate {
     private var trustedMain: URL?
     private var syncID: UInt = 0
     private var waiting: SyncIntent?
-    private var composing = false
+    private(set) var composing = false
     private enum SyncIntent {
         case source(Int, Int)
         case page(Int, CGPoint)
@@ -133,14 +148,31 @@ final class Editor: NSView, NSSplitViewDelegate {
         text = content
         self.kind = kind
         compiler = Compiler.guess(content)
+        if kind == "tex" {
+            presentation = .layout(.split)
+        } else if kind == "md" {
+            presentation = WritingFeature.enabled ? .writing(returnTo: .source) : .layout(.split)
+            lastEditablePresentation = presentation
+        } else {
+            presentation = .layout(.source)
+        }
         let c = WKWebViewConfiguration()
         c.websiteDataStore = .nonPersistent()
         #if CLIO_QA
             // The integration checks run behind the user's foreground app.
             c.preferences.inactiveSchedulingPolicy = .none
         #endif
-        let trap =
-            "window.addEventListener('error', e=>window.webkit.messageHandlers.clio.postMessage({type:'error'}));"
+        // Report positions in the bundled script without leaking document text,
+        // local file paths, or rejected promise values to the system log.
+        let trap = """
+            const reportClioError = (kind, line, column) =>
+              window.webkit.messageHandlers.clio.postMessage({type:'error',kind,line,column});
+            addEventListener('error', e=>reportClioError('script',e.lineno||0,e.colno||0));
+            addEventListener('unhandledrejection', e=>{
+              const reason=e.reason;
+              reportClioError('promise',Number(reason?.line)||0,Number(reason?.column)||0)
+            });
+            """
         c.userContentController.addUserScript(
             WKUserScript(source: trap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         c.userContentController.add(bridge, name: "clio")
@@ -148,16 +180,22 @@ final class Editor: NSView, NSSplitViewDelegate {
         web = DocumentWebView(frame: .zero, configuration: c)
         super.init(frame: NSRect(x: 0, y: 0, width: 900, height: 620))
         bridge.owner = self
+        (web as? DocumentWebView)?.editor = self
         scale.editor = self
         web.navigationDelegate = bridge
         web.underPageBackgroundColor = sourceTone
         web.allowsMagnification = false
         if kind == "tex" {
             installTeXLayout()
+        } else if kind == "md" {
+            mdStage.autoresizesSubviews = false
+            mdStage.onLayout = { [weak self] in self?.placeMDStage() }
+            mdStage.addSubview(web)
+            fill(mdStage)
+            markdown = MarkdownReading(self)
+            placeMDStage()
         } else {
             fill(web)
-            mode = kind == "md" ? 1 : 0
-            if kind == "md" { markdown = MarkdownReading(self) }
         }
         reload()
     }
@@ -176,6 +214,7 @@ final class Editor: NSView, NSSplitViewDelegate {
     }
     override func layout() {
         super.layout()
+        placeMDStage()
         markdown?.place()
     }
 
@@ -273,6 +312,125 @@ final class Editor: NSView, NSSplitViewDelegate {
             pendingDividerRestore = false
             restoreDivider()
         }
+    }
+    func placeMDStage() {
+        guard kind == "md" else { return }
+        let bounds = mdStage.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let shown = outlineVisible
+        let defaultWidth = min(252, max(202, (bounds.width * 0.22).rounded()))
+        let sideWidth = min(
+            bounds.width,
+            preferredOutlineWidth.map { min(min(400, max(202, (bounds.width * 0.45).rounded())), max(176, $0)) }
+                ?? defaultWidth)
+        outlineFloats = shown && bounds.width < 684
+        let left = shown && !outlineFloats ? sideWidth : 0
+        if let outline = markdownOutline {
+            outline.isHidden = !shown
+            if shown {
+                outline.frame = CGRect(x: 0, y: 0, width: sideWidth, height: bounds.height)
+                outline.wantsLayer = true
+                outline.layer?.masksToBounds = false
+                outline.layer?.shadowColor = NSColor.black.cgColor
+                outline.layer?.shadowRadius = 12
+                outline.layer?.shadowOpacity = outlineFloats ? 0.18 : 0
+                outline.layer?.shadowOffset = CGSize(width: 0, height: -3)
+                outline.window?.invalidateCursorRects(for: outline.resizeHandle)
+            }
+        }
+        let target = CGRect(x: left, y: 0, width: max(1, bounds.width - left), height: bounds.height)
+        if web.frame != target { web.frame = target }
+        markdown?.place()
+    }
+    func resizeOutline(to newWidth: CGFloat) {
+        guard kind == "md", mdStage.bounds.width > 0 else { return }
+        let maxW = min(400, max(202, (mdStage.bounds.width * 0.45).rounded()))
+        preferredOutlineWidth = min(maxW, max(176, newWidth.rounded()))
+        placeMDStage()
+    }
+    func toggleOutline() {
+        guard kind == "md" else { return }
+        setOutline(!outlineVisible)
+    }
+    func setOutline(_ shown: Bool) {
+        guard kind == "md", outlineVisible != shown else { return }
+        outlineVisible = shown
+        if shown {
+            if markdownOutline == nil {
+                let outline = MarkdownOutline()
+                outline.onSelect = { [weak self] item in
+                    guard let self else { return }
+                    self.js("jumpToHeading(\(item.from),\(item.line))")
+                    if self.outlineFloats { self.setOutline(false) }
+                }
+                outline.onClose = { [weak self] in self?.setOutline(false) }
+                outline.onResize = { [weak self] width in self?.resizeOutline(to: width) }
+                markdownOutline = outline
+                mdStage.addSubview(outline)
+            }
+            markdownOutline?.update(items: cachedOutline)
+        } else {
+            markdownOutline?.isHidden = true
+        }
+        placeMDStage()
+        refresh?()
+    }
+    func insertTable(cols: Int, rows: Int) {
+        guard kind == "md", mode != 2 else { return }
+        js("insertTable(\(cols),\(rows))")
+    }
+    func showTableDialog() {
+        guard kind == "md", mode != 2 else { return }
+        let alert = NSAlert()
+        alert.messageText = "插入表格"
+        alert.informativeText = "指定列数和数据行数（另含表头行）。"
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 12
+        let colsField = NSTextField(string: "3")
+        colsField.frame = NSRect(x: 0, y: 0, width: 52, height: 22)
+        colsField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        let rowsField = NSTextField(string: "2")
+        rowsField.frame = NSRect(x: 0, y: 0, width: 52, height: 22)
+        rowsField.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        stack.addArrangedSubview(label("列数", 12, .regular, primaryInk))
+        stack.addArrangedSubview(colsField)
+        stack.addArrangedSubview(label("行数", 12, .regular, primaryInk))
+        stack.addArrangedSubview(rowsField)
+        stack.frame = NSRect(x: 0, y: 0, width: 210, height: 28)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "插入")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let cols = max(1, min(20, Int(colsField.stringValue) ?? 3))
+            let rows = max(1, min(50, Int(rowsField.stringValue) ?? 2))
+            insertTable(cols: cols, rows: rows)
+        }
+    }
+    func revealSourceFromWriting(offset: Int) {
+        guard kind == "md" else { return }
+        if presentationBeforeComparison != nil { panePresentation = .layout(.source) }
+        transition(to: .layout(.source))
+        js("revealSource(\(offset))")
+        focusWritingPane()
+    }
+    func insertSnippetAt(offset: Int?, replaceTo: Int?, markdown: String) {
+        guard kind == "md", ready else { return }
+        let startArg = offset.map(String.init) ?? "null"
+        let endArg = replaceTo.map(String.init) ?? "null"
+        js("insertSnippetAt(\(startArg),\(endArg),\(json(markdown)))")
+    }
+    func replaceRangeText(from: Int, to: Int, text: String) {
+        guard kind == "md", ready else { return }
+        js("replaceRangeText(\(from),\(to),\(json(text)))")
+    }
+    func beginCropPreview() {
+        guard kind == "md", isWriting else { return }
+        transition(to: .layout(.preview), clearingCropRestore: false)
+    }
+    func endCropPreview(restoring saved: EditorPresentation) {
+        guard kind == "md" else { return }
+        transition(to: saved, clearingCropRestore: false)
     }
     func resizeProjectTree(to newWidth: CGFloat) {
         guard texStage.bounds.width > 0 else { return }
@@ -385,16 +543,21 @@ final class Editor: NSView, NSSplitViewDelegate {
             // until the callback, never the tab, editor or document.
             web.evaluateJavaScript("window.clio." + script) { [web] _, err in
                 withExtendedLifetime(web) {
-                    if let err { NSLog("Clio script: %@", err as NSError) }
+                    if let err = err as NSError? {
+                        let line = err.userInfo["WKJavaScriptExceptionLineNumber"] as? Int ?? 0
+                        let column = err.userInfo["WKJavaScriptExceptionColumnNumber"] as? Int ?? 0
+                        NSLog("Clio WebKit call failed (%ld) at %ld:%ld", err.code, line, column)
+                    }
                 }
             }
         }
     }
     static let zoomStops: [CGFloat] = [0.5, 0.67, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
-    var activeZoom: CGFloat { kind == "md" && previewHasFocus ? previewZoom : sourceZoom }
+    var usesReadingZoom: Bool { kind == "md" && (isWriting || previewHasFocus) }
+    var activeZoom: CGFloat { usesReadingZoom ? previewZoom : sourceZoom }
 
     func setActiveZoom(_ value: CGFloat) {
-        if kind == "md" && previewHasFocus { setPreviewZoom(value) } else { setSourceZoom(value) }
+        if usesReadingZoom { setPreviewZoom(value) } else { setSourceZoom(value) }
     }
     func setSourceZoom(_ value: CGFloat) {
         let clamped = min(3, max(0.5, (value * 1000).rounded() / 1000))
@@ -443,12 +606,43 @@ final class Editor: NSView, NSSplitViewDelegate {
         let stem = file?.stem ?? ""
         js(
             "create(" + json(text) + "," + json(kind) + ",\(kind=="md" ? mode:0),\(sessionID),"
-                + json(file?.ext ?? "") + ")")
+                + json(file?.ext ?? "") + ",\(isWriting))")
         if !stem.isEmpty { js("setTitle(" + json(stem) + ")") }
         js("setZoom('source',\(sourceZoom))")
         if kind == "md" { js("setZoom('preview',\(previewZoom))") }
         js("link(\(scrollEnabled))")
         installScrollIndex(align: false)
+    }
+    func flushInput(includeImages: Bool, _ completion: @escaping (Bool, [NSRange]) -> Void) {
+        guard ready else {
+            completion(false, [])
+            return
+        }
+        let id = sessionID
+        web.callAsyncJavaScript(
+            "return await clio.flushWhenReady(token,images)", arguments: ["token": id, "images": includeImages],
+            in: nil, in: .page
+        ) { [weak self] result in
+            guard let self, self.sessionID == id, case .success(let value) = result,
+                let info = value as? [String: Any],
+                info["session"] as? Int == id, let rev = info["revision"] as? Int,
+                rev >= self.textRevision, let composing = info["composing"] as? Bool,
+                let images = info["images"] as? [[Int]]
+            else {
+                completion(false, [])
+                return
+            }
+            if rev > self.textRevision {
+                self.applyChange(info)
+            } else {
+                self.composing = composing
+            }
+            let paths = images.compactMap { pair -> NSRange? in
+                guard pair.count == 2 else { return nil }
+                return NSRange(location: pair[0], length: pair[1])
+            }
+            completion(self.textRevision == rev && !self.composing, paths)
+        }
     }
     func checkPreviewRevision(_ completion: @escaping (Bool) -> Void) {
         let id = sessionID
@@ -476,18 +670,23 @@ final class Editor: NSView, NSSplitViewDelegate {
             return
         }
         textRevision = revision
+        let wasComposing = composing
         composing = info["composing"] as? Bool == true
-        if !SourceFile.same(text, new) {
+        let changed = !SourceFile.same(text, new)
+        if changed {
             text = new
             onChange?(new)
         }
-        guard kind == "tex" else { return }
+        guard kind == "tex", changed || composing != wasComposing else { return }
         pending?.cancel()
         pending = nil
         if !composing {
             if live { scheduleAutomaticBuild() }
             scheduleIndexRefresh()
-            notifyStatus()
+            // Typing invalidates the previous result without walking open tabs or
+            // querying disk. Undoing to the compiled source needs a fresh check.
+            notifyStatus(current: false)
+            if !live, product?.inputs.matchesSource(text) == true { pollProject() }
         }
     }
     func adoptDiskText(_ value: String, completion: @escaping (Bool) -> Void) {
@@ -527,14 +726,24 @@ final class Editor: NSView, NSSplitViewDelegate {
             self.sessionID = oldID &+ 1
             self.textRevision = 0
             installed()
-            for msg in queued { self.applyChange(msg) }
+            for msg in queued { self.receive(msg) }
         }
     }
 
     func receive(_ info: [String: Any]) {
+        // replaceFromDisk emits the new outline synchronously, before WebKit
+        // acknowledges the session change. Preserve message order until then.
+        if let pendingAdoptSession, info["session"] as? Int == pendingAdoptSession,
+            let type = info["type"] as? String, ["change", "position", "outline", "activeHeading"].contains(type)
+        {
+            pendingAdoptMessages.append(info)
+            return
+        }
         let line = info["line"] as? Int ?? 1
         switch info["type"] as? String {
-        case "error": NSLog("Clio WebKit: renderer error")
+        case "error":
+            let kind = (info["kind"] as? String) == "promise" ? "promise" : "script"
+            NSLog("Clio WebKit %@ error at %ld:%ld (session %ld)", kind, line, info["column"] as? Int ?? 0, sessionID)
         case "ready":
             ready = true
             createEditor()
@@ -553,6 +762,27 @@ final class Editor: NSView, NSSplitViewDelegate {
             }
         case "previewBounds": markdown?.boundsChanged(info)
         case "context": markdown?.context(info)
+        case "writingContext": markdown?.writingContext(info)
+        case "writingTableContext": markdown?.writingTableContext(info)
+        case "writingImageContext": markdown?.writingImageContext(info)
+        case "writingImageRelocate": markdown?.writingImageRelocate(info)
+        case "pasteImage":
+            if kind == "md", let doc = markdown?.document {
+                let from = info["from"] as? Int ?? 0
+                let to = info["to"] as? Int ?? from
+                MarkdownAssets.pasteClipboardImage(into: doc, at: from, replaceTo: to)
+            }
+        case "outline":
+            if kind == "md", (info["session"] as? Int) == sessionID,
+                let raw = info["items"] as? [[String: Any]]
+            {
+                cachedOutline = raw.compactMap(OutlineItem.init)
+                markdownOutline?.update(items: cachedOutline)
+            }
+        case "activeHeading":
+            if kind == "md", (info["session"] as? Int) == sessionID, let from = info["from"] as? Int {
+                markdownOutline?.setActive(from: from)
+            }
         case "previewSelection": markdown?.showSelection(info)
         case "formula":
             if kind == "md", let text = info["text"] as? String { MarkdownReading.copyText(text) }
@@ -561,10 +791,6 @@ final class Editor: NSView, NSSplitViewDelegate {
                 position = next
             }
         case "change":
-            if let id = info["session"] as? Int, id == pendingAdoptSession {
-                pendingAdoptMessages.append(info)
-                return
-            }
             applyChange(info)
         case "focus":
             activatePane(info["preview"] as? Bool == true)
@@ -587,7 +813,8 @@ final class Editor: NSView, NSSplitViewDelegate {
             if dest == file.normalized { jump(line) } else { onSource?(dest, line, main) }
         case "jump":
             if kind == "md" {
-                if mode == 0 { setMode(modeBeforeComparison == nil ? 1 : 2) }
+                if isWriting { transition(to: .layout(.preview)) }
+                else if mode == 0 { setMode(modeBeforeComparison == nil ? 1 : 2) }
                 js("locateLine(\(line))")
             } else if kind == "tex" {
                 if product == nil && !busy && pending == nil {
@@ -678,7 +905,10 @@ final class Editor: NSView, NSSplitViewDelegate {
             focusWritingPane()
             return
         }
-        if cmd == "jump", kind == "md", mode == 0 { setMode(modeBeforeComparison == nil ? 1 : 2) }
+        if cmd == "jump", kind == "md" {
+            if isWriting { transition(to: .layout(.preview)) }
+            else if mode == 0 { setMode(modeBeforeComparison == nil ? 1 : 2) }
+        }
         if ["bold", "italic", "insertLink"].contains(cmd), kind == "md" {
             if mode == 2 { setMode(modeBeforeComparison == nil ? 1 : 0) }
             activatePane(false)
@@ -727,23 +957,63 @@ final class Editor: NSView, NSSplitViewDelegate {
     }
     func setComparison(_ comparing: Bool) {
         guard kind == "md" || kind == "tex" else { return }
-        if comparing && modeBeforeComparison == nil {
-            modeBeforeComparison = mode
-            if let paneMode { setMode(paneMode) } else if mode == 1 { setMode(previewHasFocus ? 2 : 0) }
-        } else if !comparing, let old = modeBeforeComparison {
-            modeBeforeComparison = nil
-            setMode(old)
+        if comparing && presentationBeforeComparison == nil {
+            presentationBeforeComparison = presentation
+            if let saved = panePresentation {
+                transition(to: saved)
+            } else if presentation.isWriting {
+                // Keep Writing active when entering a split pane.
+            } else if presentation == .layout(.split) {
+                transition(to: .layout(previewHasFocus ? .preview : .source))
+            }
+        } else if !comparing, let old = presentationBeforeComparison {
+            presentationBeforeComparison = nil
+            transition(to: old)
         }
     }
     func chooseMode(_ n: Int) {
-        guard (0...2).contains(n) else { return }
-        if modeBeforeComparison != nil { paneMode = n }
-        setMode(n)
+        guard let layout = EditorLayout(rawValue: n) else { return }
+        let target = EditorPresentation.layout(layout)
+        if presentationBeforeComparison != nil { panePresentation = target }
+        transition(to: target)
+    }
+    func toggleWriting() {
+        guard kind == "md", WritingFeature.enabled else { return }
+        let target: EditorPresentation
+        if case .writing(let back) = presentation {
+            target = .layout(back)
+        } else {
+            target = .writing(returnTo: presentation.layout)
+        }
+        if presentationBeforeComparison != nil { panePresentation = target }
+        transition(to: target)
+        if !target.isWriting && target.layout == .source || target.isWriting { focusWritingPane() }
+    }
+    func toggleWritingOrSource() {
+        guard kind == "md", WritingFeature.enabled else { return }
+        let target: EditorPresentation =
+            presentation.isWriting ? .layout(.source) : .writing(returnTo: presentation.layout)
+        if presentationBeforeComparison != nil { panePresentation = target }
+        transition(to: target)
+        focusWritingPane()
     }
     func setMode(_ n: Int) {
-        guard kind == "md" || kind == "tex", (0...2).contains(n) else { return }
-        guard mode != n else { return }
-        markdown?.cancel()
+        guard let layout = EditorLayout(rawValue: n) else { return }
+        transition(to: .layout(layout))
+    }
+    func transition(to target: EditorPresentation, clearingCropRestore: Bool = true) {
+        guard kind == "md" || kind == "tex" else { return }
+        let coerced: EditorPresentation
+        if case .writing(let back) = target, kind != "md" || !WritingFeature.enabled {
+            coerced = .layout(back)
+        } else {
+            coerced = target
+        }
+        guard presentation != coerced else { return }
+        if clearingCropRestore {
+            markdown?.restorePresentationAfterCrop = nil
+            markdown?.cancel()
+        }
         scale.popup.close()
         reader?.scale.popup.close()
         if kind == "tex", mode == 1, split.bounds.width > 0 {
@@ -751,9 +1021,12 @@ final class Editor: NSView, NSSplitViewDelegate {
                 0.25, min(0.75, web.frame.width / max(1, split.bounds.width - split.dividerThickness)))
         }
         let shouldFocus = (window?.firstResponder as? NSView)?.isDescendant(of: self) == true
-        mode = n
-        if mode == 0 { preferredPreview = false }
-        if mode == 2 { preferredPreview = true }
+        presentation = coerced
+        if coerced.isWriting || coerced == .layout(.source) || coerced == .layout(.split) {
+            lastEditablePresentation = coerced
+        }
+        if coerced.isWriting || coerced == .layout(.source) { preferredPreview = false }
+        if coerced == .layout(.preview) { preferredPreview = true }
         if kind == "tex" {
             js("link(\(scrollEnabled))")
             if mode == 0, let r = reader {
@@ -768,7 +1041,7 @@ final class Editor: NSView, NSSplitViewDelegate {
             split.layoutSubtreeIfNeeded()
             viewportChanged()
         } else {
-            js("mode(\(mode))")
+            js("setPresentation(\(mode),\(isWriting))")
             markdown?.place()
         }
         if shouldFocus { focusWritingPane() }

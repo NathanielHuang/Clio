@@ -17,6 +17,7 @@ import WebKit
     notes += "末段"
     try! notes.write(to: file, atomically: true, encoding: .utf8)
     guard let editor = desk.open(file)?.editor else { exit(3) }
+    editor.setMode(1)
     @MainActor func measure(_ tries: Int) {
         if !editor.ready && tries > 0 {
             later(0.15) { measure(tries - 1) }
@@ -44,6 +45,11 @@ import WebKit
               await sleep(80)
             }
             const retained=first===a.querySelector('.katex'), length=clio.getText().length
+            clio.replaceRangeText(3,5,'中文🌙e\u0301')
+            clio.command('undo')
+            clio.command('redo')
+            await sleep(100)
+            const patched=clio.getText()
             const tail='## 对照\n\n- 第一项\n- $b_2$\n\n|A|B|\n|---|---|\n|3|4|\n\n$$\nx+y\n$$'
             clio.create(tail,'md',1,-1)
             const math=a.querySelector('.katex'), table=a.querySelector('table'), row=table.querySelector('tbody tr')
@@ -63,7 +69,46 @@ import WebKit
             clio.append('并立即导出')
             await clio.preparePrint()
             const printed=a.textContent.includes('仅源码输入并立即导出')
-            return {times,count,retained,length,reranged,restored,deferred,caughtUp,printed}
+            // Shift every widget, then interact with the live DOM. A correct
+            // visual layout can still retain callbacks to obsolete offsets.
+            const section=s=>'<details>\n<summary>'+s+'</summary>\n\n正文\n\n</details>\n\n'
+            const sample='原段落\n\n'+section('甲')+section('乙')+'$$\nx^2\n$$\n\n| A | B |\n|---|---|\n| 1 | 2 |'
+            clio.create(sample,'md',0,-3,'md',true)
+            await sleep(180)
+            clio.replaceRangeText(1,1,'较长的中文输入')
+            await sleep(50)
+            const buttons=()=>[...document.querySelectorAll('.cm-md-summary-bar')]
+            const click=e=>e.dispatchEvent(new MouseEvent('mousedown',{button:0,bubbles:true,cancelable:true}))
+            click(buttons()[1])
+            await sleep(50)
+            const shifted=sample.replace('原','原较长的中文输入')
+            const targets=buttons().map(el=>el.getAttribute('aria-expanded')).join(',')==='false,true'
+              && Number(document.querySelector('.cm-md-table-wrap').dataset.tableFrom)===shifted.indexOf('| A')
+            click(document.querySelector('.cm-md-display-math'))
+            await sleep(60)
+            const field=document.querySelector('.cm-md-tex-input')
+            field.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))
+            field.value='y'
+            field.dispatchEvent(new InputEvent('input',{isComposing:true,bubbles:true}))
+            let finished=false
+            const pending=clio.flushWhenReady(-3,false).then(result=>{finished=true;return result})
+            await sleep(40)
+            const waiting=!finished
+            field.value='y^2'
+            field.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}))
+            const exact=waiting && (await pending)?.text===shifted.replace('x^2','y^2')
+            const stress='段首测试。\n\n'+'<details>\n<summary>测试</summary>\n\n段内正文。\n\n</details>\n\n'.repeat(2000)
+            clio.create(stress,'md',0,-2,'md',true)
+            await sleep(280)
+            const keys=[]
+            for(let n=0;n<24;n++) {
+              const t=performance.now()
+              clio.replaceRangeText(1,n%2?2:1,n%2?'':'测')
+              if(n>=4) keys.push(performance.now()-t)
+              await sleep(20)
+            }
+            return {times,count,retained,length,reranged,restored,deferred,caughtUp,printed,patched,keys,
+              stable:clio.getText()===stress,targets,exact}
             """#
         editor.web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
             guard case .success(let info as [String: Any]) = result, let times = info["times"] as? [Double]
@@ -84,6 +129,16 @@ import WebKit
                 info["deferred"] as? Bool == true && info["caughtUp"] as? Bool == true
                     && info["printed"] as? Bool == true,
                 "source-only mode defers rendering and catches up before preview and print")
+            let prefix = notes.replacingCharacters(in: notes.index(notes.startIndex, offsetBy: 3)..<notes.index(notes.startIndex, offsetBy: 5), with: "中文🌙e\u{301}")
+            let expected = prefix + (0..<7).map { "补充\($0)" }.joined()
+            test(SourceFile.same(info["patched"] as? String, expected) && SourceFile.same(editor.text, expected),
+                "large WebKit edits, undo and redo reach Swift with precise UTF-16 offsets")
+            test(info["targets"] as? Bool == true, "shifted disclosure and table keep their own targets")
+            test(info["exact"] as? Bool == true, "saving a shifted formula waits for the final IME candidate")
+            if let keys = info["keys"] as? [Double], keys.count == 20 {
+                trace("Writing 2000 disclosures, edit median \(keys.sorted()[10]) ms, p90 \(keys.sorted()[18]) ms")
+            }
+            test(info["stable"] as? Bool == true, "writing mode keeps exact text through repeated edits in a long document")
             measureProject(desk, folder)
         }
     }

@@ -104,7 +104,7 @@ final class Document {
         baselinePath = url?.path
         let ext = url?.ext ?? defaultKind
         let data =
-            try recovery?.content ?? url.map {
+            try recovery?.restoredContent() ?? url.map {
                 try Data(contentsOf: $0)
             } ?? Data()
         recovered = recovery != nil
@@ -209,11 +209,12 @@ final class Document {
                 NSWorkspace.shared.open(u)
                 return
             }
-            if !u.isFileURL { return }
+            guard u.isFileURL else { return }
         }
         var targetURL: URL?
         var fragment: String? = rawFrag
         if let u = URL(string: link, relativeTo: file?.folder), u.isFileURL {
+            if let host = u.host, !host.isEmpty, host.lowercased() != "localhost" { return }
             if (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                 targetURL = URL(fileURLWithPath: u.path)
             }
@@ -229,14 +230,25 @@ final class Document {
                 .file
             {
                 targetURL = linked
-            } else if let openMatch = pool.first(where: { $0.file?.name == candidateName })?
-                .file
-            {
-                targetURL = openMatch
-            } else if let recentMatch = desk?.recent.first(where: {
-                $0.name == candidateName && fm.fileExists(atPath: $0.path)
-            }) {
-                targetURL = recentMatch
+            } else {
+                var candidates = [URL]()
+                var seenPaths = Set<String>()
+                for item in pool.compactMap(\.file) + (desk?.recent ?? []) {
+                    let norm = item.normalized
+                    guard norm.name == candidateName, fm.fileExists(atPath: norm.path),
+                        seenPaths.insert(norm.path).inserted
+                    else { continue }
+                    candidates.append(norm)
+                }
+                if candidates.count == 1 {
+                    targetURL = candidates[0]
+                } else if candidates.count > 1 {
+                    let listed = candidates.prefix(3).map { $0.folder.name + "/" + $0.name }
+                    let buttons = Array(listed) + ["取消"]
+                    let choice = confirm(
+                        "找到多个同名文件“\(candidateName)”", "请选择要打开的原文：", buttons: buttons)
+                    if choice < listed.count { targetURL = candidates[choice] }
+                }
             }
         }
         guard let resolved = targetURL else { return }
@@ -343,7 +355,22 @@ final class Document {
         if e.mode == 0 && desk?.right == nil { e.setMode(1) }
         e.build()
     }
-    @discardableResult func save(as copy: Bool = false) -> Bool {
+    private var saveRequest = 0
+    func saveInteractive(as copy: Bool = false) {
+        if let ed = editor, ed.ready {
+            saveRequest &+= 1
+            let request = saveRequest
+            let images = kind == "md" && (copy || sample || external || changedOnDisk)
+            ed.flushInput(includeImages: images) { [weak self] ok, paths in
+                guard let self, self.saveRequest == request else { return }
+                guard ok else { NSSound.beep(); return }
+                _ = self.save(as: copy, imagePaths: paths)
+            }
+        } else {
+            _ = save(as: copy)
+        }
+    }
+    @discardableResult func save(as copy: Bool = false, imagePaths: [NSRange] = []) -> Bool {
         keepTab()
         guard !refreshing, reader?.commitInlineIfNeeded() != false else { return false }
         guard reader != nil || editor != nil else { return true }
@@ -376,13 +403,30 @@ final class Document {
                 return false
             }
             switch confirm("磁盘上的文件已变化", "可另存当前修改，避免覆盖外部版本。", buttons: ["另存为", "取消", "覆盖磁盘版本"]) {
-            case 0: return save(as: true)
+            case 0: return save(as: true, imagePaths: imagePaths)
             case 2: break
             default: return false
             }
         }
         do {
-            try publishCurrent(to: normalizedTarget, expected: expected)
+            if kind == "md", !imagePaths.isEmpty, let oldFile = file, let ed = editor,
+                oldFile.folder.normalized != normalizedTarget.folder.normalized
+            {
+                let original = ed.text
+                let result = try MarkdownAssets.saveCopy(
+                    from: oldFile, to: normalizedTarget, markdown: original, paths: imagePaths
+                ) { updated in
+                    guard SourceFile.same(original, ed.text) else { throw TeXFailure("文稿已变化，请重新保存。") }
+                    try publishCurrent(to: normalizedTarget, expected: expected, textOverride: updated)
+                }
+                guard let updated = result else { return false }
+                if !SourceFile.same(original, updated) {
+                    ed.replaceRangeText(from: 0, to: original.utf16.count, text: updated)
+                    ed.text = updated
+                }
+            } else {
+                try publishCurrent(to: normalizedTarget, expected: expected)
+            }
             if let r = reader {
                 r.savedID = r.identity
             } else if let ed = editor {
@@ -431,6 +475,12 @@ final class Document {
     }
     func closeIfNeeded() -> Bool {
         guard !refreshing else { return false }
+        if editor?.composing == true {
+            desk?.window.makeFirstResponder(nil)
+            NSSound.beep()
+            return false
+        }
+        saveRequest &+= 1
         let inlineBlocked = reader?.commitInlineIfNeeded() == false
         remember()
         guard dirty || inlineBlocked else { return true }

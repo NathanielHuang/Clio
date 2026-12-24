@@ -102,6 +102,8 @@ import PDFKit
                             (value as? [Bool]) == [true, true] && !doc.dirty && !doc.external && doc.bom
                                 && doc.newline == "\r\n",
                             "refresh keeps reading position and text encoding in WebKit")
+                        test(editor.cachedOutline.first?.text.hasPrefix("新稿") == true,
+                            "external refresh adopts the new outline before any further typing")
                         editor.append("本人修改\n")
                         later(0.18) {
                             let previous = FileVersion(file)

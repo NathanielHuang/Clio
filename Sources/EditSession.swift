@@ -112,7 +112,10 @@ final class EditSession: NSObject, NSTextViewDelegate {
             return
         }
         let sel = d.view.selectedRange()
-        guard sel.location < storage.length else {
+        let host = reader.scrollHost.bounds
+        guard sel.location < storage.length, sel.length <= storage.length - sel.location,
+            host.width > 12, host.height > 12, let container = d.view.textContainer
+        else {
             hideLocalFormatBar()
             return
         }
@@ -136,17 +139,23 @@ final class EditSession: NSObject, NSTextViewDelegate {
             forCharacterRange: sel, actualCharacterRange: nil) ?? sel
         let localRect =
             d.view.layoutManager?.boundingRect(
-                forGlyphRange: glyphRange, in: d.view.textContainer!) ?? d.view.bounds
+                forGlyphRange: glyphRange, in: container) ?? d.view.bounds
         let inView = localRect.offsetBy(dx: d.view.textContainerOrigin.x, dy: d.view.textContainerOrigin.y)
         let inHost = reader.scrollHost.convert(inView, from: d.view)
-        let bounds = reader.scrollHost.bounds.insetBy(dx: 6, dy: 6)
+        let bounds = host.insetBy(dx: 6, dy: 6)
+        guard inHost.midX.isFinite, inHost.minY.isFinite, inHost.maxY.isFinite,
+            bar.frame.height <= bounds.height, bar.frame.width <= bounds.width else {
+            hideLocalFormatBar()
+            return
+        }
         let x = min(bounds.maxX - bar.frame.width, max(bounds.minX, inHost.midX - bar.frame.width / 2))
         let aboveY = inHost.maxY + 8
         let y =
             aboveY + bar.frame.height <= bounds.maxY
             ? aboveY
             : max(bounds.minY, inHost.minY - bar.frame.height - 8)
-        bar.setFrameOrigin(CGPoint(x: x.rounded(), y: y.rounded()))
+        let top = min(bounds.maxY - bar.frame.height, max(bounds.minY, y))
+        bar.setFrameOrigin(CGPoint(x: x.rounded(), y: top.rounded()))
         bar.isHidden = false
     }
     func textViewDidChangeSelection(_ notification: Notification) {

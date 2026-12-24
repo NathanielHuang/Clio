@@ -2,7 +2,10 @@ import AppKit
 import WebKit
 
 extension Document {
-    var markdownPreview: MarkdownReading? { editor?.mode == 0 ? nil : editor?.markdown }
+    var markdownPreview: MarkdownReading? {
+        guard let editor, editor.kind == "md", editor.mode != 0 || editor.isWriting else { return nil }
+        return editor.markdown
+    }
     var canCapture: Bool { visiblePDF != nil || (markdownPreview != nil && editor?.ready == true) }
     var cropping: Bool {
         visiblePDF?.cropMode == true || markdownPreview?.crop != nil || markdownPreview?.starting != nil
@@ -161,31 +164,58 @@ extension MarkdownReading {
             cancel()
             return
         }
-        guard let editor, editor.ready, editor.mode != 0 else { return }
+        guard let editor, editor.ready, editor.mode != 0 || editor.isWriting else { return }
         let token = UUID()
         starting = token
-        editor.web.evaluateJavaScript("window.clio.startShot()") { [weak self, weak editor] value, _ in
+        if editor.isWriting {
+            restorePresentationAfterCrop = editor.presentation
+            editor.beginCropPreview()
+        }
+        let begin = { [weak self, weak editor] in
             guard let self, let editor, self.starting == token else { return }
-            self.starting = nil
-            guard let info = value as? [String: Any], let r = Self.rect(info), editor.mode != 0 else { return }
-            self.viewport = r
-            let overlay = MarkdownCrop(self, frame: self.previewFrame)
-            self.crop = overlay
-            self.place()
-            editor.addSubview(overlay)
-            editor.window?.makeFirstResponder(overlay)
-            editor.refresh?()
+            editor.web.evaluateJavaScript("window.clio.startShot()") { [weak self, weak editor] value, _ in
+                guard let self, let editor, self.starting == token else { return }
+                self.starting = nil
+                guard let info = value as? [String: Any], let r = Self.rect(info), editor.mode != 0 else {
+                    if let saved = self.restorePresentationAfterCrop {
+                        self.restorePresentationAfterCrop = nil
+                        editor.endCropPreview(restoring: saved)
+                    }
+                    return
+                }
+                self.viewport = r
+                let overlay = MarkdownCrop(self, frame: self.previewFrame)
+                self.crop = overlay
+                self.place()
+                editor.addSubview(overlay)
+                editor.window?.makeFirstResponder(overlay)
+                editor.refresh?()
+            }
+        }
+        if restorePresentationAfterCrop != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: begin)
+        } else {
+            begin()
         }
     }
     func cancel() {
         starting = nil
-        guard let overlay = crop else { return }
-        let focused = overlay.window?.firstResponder === overlay
-        overlay.removeFromSuperview()
-        crop = nil
-        place()
-        if focused { editor?.focusWritingPane() }
-        editor?.refresh?()
+        let saved = restorePresentationAfterCrop
+        restorePresentationAfterCrop = nil
+        if let overlay = crop {
+            let focused = overlay.window?.firstResponder === overlay
+            overlay.removeFromSuperview()
+            crop = nil
+            if let saved {
+                editor?.endCropPreview(restoring: saved)
+            } else {
+                place()
+            }
+            if focused { editor?.focusWritingPane() }
+            editor?.refresh?()
+        } else if let saved {
+            editor?.endCropPreview(restoring: saved)
+        }
     }
     func snapshot(_ area: CGRect, _ action: CropAction) {
         guard let editor, !taking, editor.mode != 0, let window = editor.window else { return }

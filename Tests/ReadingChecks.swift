@@ -2,6 +2,17 @@ import AppKit
 import PDFKit
 
 func readingChecks(_ r: Reader, done: @escaping () -> Void) {
+    var hits = HoverLinks()
+    let page = PDFPage()
+    let old = PDFAnnotation(bounds: CGRect(x: 10, y: 90, width: 100, height: 90), forType: .link, withProperties: nil)
+    let top = PDFAnnotation(bounds: CGRect(x: 20, y: 120, width: 75, height: 40), forType: .link, withProperties: nil)
+    page.addAnnotation(old)
+    page.addAnnotation(top)
+    page.addAnnotation(PDFAnnotation(bounds: top.bounds, forType: .square, withProperties: nil))
+    let point = CGPoint(x: 30, y: 129)
+    test(hits.link(at: point, on: page) === top
+        && hits.link(at: CGPoint(x: 11, y: 170), on: page) === old
+        && hits.link(at: point, on: PDFPage()) == nil, "hover preserves overlapping link order and resets on page change")
     r.setNavigator(true)
     r.layoutSubtreeIfNeeded()
     let tables =
@@ -88,6 +99,7 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
         return done()
     }
     let frame = window.frame
+    let minSize = window.minSize
     func resize(_ width: CGFloat) {
         window.setContentSize(CGSize(width: width, height: 790))
         window.contentView?.layoutSubtreeIfNeeded()
@@ -98,6 +110,11 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
     }
     func same(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.midX - b.midX) < 1 && abs(a.midY - b.midY) < 1 && abs(a.width - b.width) < 1
+    }
+    func details(_ expected: CGRect) -> String {
+        let actual = sheet(1)
+        guard !same(expected, actual) else { return "" }
+        return " (expected \(expected), got \(actual), page \(r.number), scale \(r.pdf.scaleFactor), resize \(r.resizeTask != nil), bounds \(r.pdf.bounds))"
     }
     resize(720)
     r.fit("page")
@@ -119,7 +136,7 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
             : slide != nil && paper != nil && slide?.duration == paper?.duration && (slide?.duration ?? 1) < 0.3,
         "paper and sidebar share one brief transition respecting Reduce Motion")
     later(0.09) {
-        test(same(docked, sheet(1)), "no second jump after the resize debounce")
+        test(same(docked, sheet(1)), "no second jump after the resize debounce" + details(docked))
         r.setNavigator(false)
         r.setNavigator(true)
         r.setNavigator(false)
@@ -129,7 +146,7 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
                     && history == (r.trail.back.count, r.trail.forward.count)
                     && r.pdf.documentView?.layer?.animation(forKey: key) == nil
                     && r.clip?.layer?.masksToBounds == true,
-                "quick reversals restore clipping, page position and navigation history")
+                "quick reversals restore clipping, page position and navigation history" + details(original))
             func roundTrip(_ page: Int, _ name: String) {
                 r.trail.silent { r.go(page) }
                 let before = sheet(page)
@@ -147,6 +164,7 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
             roundTrip(1, "fit width")
             r.zoom(2.1, absolute: true)
             roundTrip(1, "manual zoom")
+            window.minSize = NSSize(width: min(minSize.width, 590), height: minSize.height)
             resize(590)
             let narrow = sheet(1)
             r.setNavigator(true)
@@ -154,6 +172,7 @@ private func checkSidebarMotion(_ r: Reader, done: @escaping () -> Void) {
                 r.stage.railFloats && same(narrow, sheet(1)) && r.pdf.documentView?.layer?.animation(forKey: key) == nil,
                 "a floating sidebar never moves the paper")
             r.setNavigator(false, animated: false)
+            window.minSize = minSize
             window.setFrame(frame, display: false)
             window.contentView?.layoutSubtreeIfNeeded()
             saved.restore(r)

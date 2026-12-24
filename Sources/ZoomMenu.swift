@@ -126,7 +126,7 @@ final class ZoomButton: Tool {
         if let editor {
             if direction == 0 {
                 editor.setActiveZoom(1)
-            } else if editor.kind == "md" && editor.previewHasFocus {
+            } else if editor.usesReadingZoom {
                 editor.stepPreviewZoom(direction)
             } else {
                 editor.stepSourceZoom(direction)

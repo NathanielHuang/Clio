@@ -240,7 +240,7 @@ final class Desk: NSObject, NSWindowDelegate {
                 s.nextCheckpoint = Date().addingTimeInterval(2)
                 s.checkpointWorkspace()
             }
-            if !s.showingHome {
+            if !s.showingHome, s.window.occlusionState.contains(.visible) {
                 for d in s.visible {
                     d.pollDisk()
                     if d.kind == "tex" { d.editor?.pollProject() }
@@ -383,7 +383,8 @@ final class Desk: NSObject, NSWindowDelegate {
 
     // An excerpt belongs to its source until the user explicitly chooses another note.
     func openNotes(
-        _ source: Document, _ text: String, _ page: Int, force: Bool = false, existingOnly: Bool = false
+        _ source: Document, _ text: String, _ page: Int, force: Bool = false, existingOnly: Bool = false,
+        inserting: Bool? = nil
     ) {
         guard source.reader?.commitInlineIfNeeded() != false else { return }
         var note = source.linkedNote
@@ -427,7 +428,12 @@ final class Desk: NSObject, NSWindowDelegate {
                 activate(note)
             }
         }
-        if e.mode != 0 { e.setMode(0) }
+        let willInsert = inserting ?? !text.isEmpty
+        if willInsert && e.mode == 2 {
+            let fallback: EditorPresentation =
+                WritingFeature.enabled ? .writing(returnTo: .preview) : .layout(.source)
+            e.transition(to: e.lastEditablePresentation ?? fallback)
+        }
         if !text.isEmpty {
             let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(
                 of: "\n", with: "\n> ")

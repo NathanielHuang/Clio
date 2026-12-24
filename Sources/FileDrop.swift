@@ -125,15 +125,69 @@ private final class DropOutline: NSView {
 /// Finder drags to the same destination as the rest of the window, but leave
 /// text selections and links with WebKit.
 final class DocumentWebView: WKWebView {
+    weak var editor: Editor?
     private weak var fileTarget: DropRoot?
+    private enum LocalDropKind { case none, excerpt, images }
+    private var localDrop: LocalDropKind = .none
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        registerForDraggedTypes(registeredDraggedTypes + [ExcerptDragRegistry.pasteboardType])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private static func imageFileURLs(_ pasteboard: NSPasteboard) -> [URL]? {
+        guard let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+            !urls.isEmpty,
+            urls.allSatisfy(MarkdownAssets.isSupportedImage)
+        else { return nil }
+        return urls
+    }
+
+    private func webCSSPoint(for sender: NSDraggingInfo) -> CGPoint {
+        let p = convert(sender.draggingLocation, from: nil)
+        return CGPoint(x: p.x, y: isFlipped ? p.y : bounds.height - p.y)
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        fileTarget = DropRoot.containsFiles(sender.draggingPasteboard) ? window?.contentView as? DropRoot : nil
+        let pb = sender.draggingPasteboard
+        if pb.availableType(from: [ExcerptDragRegistry.pasteboardType]) != nil {
+            fileTarget = nil
+            guard let ed = editor, ed.kind == "md", ed.mode != 2 else {
+                localDrop = .none
+                return []
+            }
+            localDrop = .excerpt
+            let pt = webCSSPoint(for: sender)
+            ed.js("showDropCaret(\(pt.x),\(pt.y))")
+            return .copy
+        }
+        if let ed = editor, ed.isWriting, Self.imageFileURLs(pb) != nil {
+            fileTarget = nil
+            localDrop = .images
+            let pt = webCSSPoint(for: sender)
+            ed.js("showDropCaret(\(pt.x),\(pt.y))")
+            return .copy
+        }
+        localDrop = .none
+        fileTarget = DropRoot.containsFiles(pb) ? window?.contentView as? DropRoot : nil
         return fileTarget?.draggingEntered(sender) ?? super.draggingEntered(sender)
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        fileTarget?.draggingUpdated(sender) ?? super.draggingUpdated(sender)
+        if localDrop != .none, let ed = editor {
+            let pt = webCSSPoint(for: sender)
+            ed.js("showDropCaret(\(pt.x),\(pt.y))")
+            return .copy
+        }
+        return fileTarget?.draggingUpdated(sender) ?? super.draggingUpdated(sender)
     }
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        if localDrop != .none {
+            editor?.js("clearDropCaret()")
+            localDrop = .none
+            return
+        }
         guard let fileTarget else {
             super.draggingExited(sender)
             return
@@ -142,20 +196,42 @@ final class DocumentWebView: WKWebView {
         self.fileTarget = nil
     }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        fileTarget != nil || super.prepareForDragOperation(sender)
+        localDrop != .none || fileTarget != nil || super.prepareForDragOperation(sender)
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        fileTarget?.performDragOperation(sender) ?? super.performDragOperation(sender)
+        if localDrop != .none, let ed = editor, let doc = ed.markdown?.document {
+            let kind = localDrop
+            localDrop = .none
+            let pb = sender.draggingPasteboard
+            let pt = webCSSPoint(for: sender)
+            let token = kind == .excerpt ? pb.string(forType: ExcerptDragRegistry.pasteboardType) : nil
+            let images = kind == .images ? Self.imageFileURLs(pb) : nil
+            evaluateJavaScript("window.clio.finishDropCaret(\(pt.x),\(pt.y))") { value, _ in
+                let offset = value as? Int ?? 0
+                if let token {
+                    ExcerptDragRegistry.dropExcerpt(token: token, into: doc, at: offset)
+                } else if let images {
+                    MarkdownAssets.importImages(
+                        images.map(ImageImportSource.fileURL), into: doc, at: offset)
+                }
+            }
+            return true
+        }
+        return fileTarget?.performDragOperation(sender) ?? super.performDragOperation(sender)
     }
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
-        if fileTarget == nil,
+        if localDrop == .none && fileTarget == nil,
             WKWebView.instancesRespond(to: #selector(NSDraggingDestination.concludeDragOperation(_:)))
         {
             super.concludeDragOperation(sender)
         }
+        editor?.js("clearDropCaret()")
+        localDrop = .none
         fileTarget = nil
     }
     override func draggingEnded(_ sender: NSDraggingInfo) {
+        editor?.js("clearDropCaret()")
+        localDrop = .none
         fileTarget?.draggingEnded(sender)
         fileTarget = nil
     }

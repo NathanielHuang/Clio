@@ -66,5 +66,8 @@ final class EditorBridge: NSObject, WKScriptMessageHandler, WKURLSchemeHandler, 
             action.request.url?.isFileURL == true && action.request.url?.path == owner?.html.path
                 ? .allow : .cancel)
     }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { owner?.reload() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        NSLog("Clio WebKit content process terminated, restoring the editor")
+        owner?.reload()
+    }
 }

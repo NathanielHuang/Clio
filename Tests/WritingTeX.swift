@@ -241,6 +241,25 @@
             let mainCopy = stage.appendingPathComponent(main.name)
             let again = try engine.build(source: mainCopy, text: author, compiler: .pdf)
             precondition(!again.data.isEmpty)
+            // The compiler follows a project link to a file outside the root.
+            // Its version must affect export, but its bytes never enter a ZIP.
+            let linked = stage.appendingPathComponent("linked.tex")
+            try fm.createSymbolicLink(at: linked, withDestinationURL: sibling)
+            let withLink = #"\documentclass{article}\begin{document}\input{linked.tex}\end{document}"#
+            let tracked = try engine.build(source: mainCopy, text: withLink, compiler: .pdf).inputs
+            func matchesLink(_ buffers: [URL: String] = [:]) -> Bool {
+                tracked.matches(source: mainCopy, text: withLink, compiler: .pdf, main: nil, others: buffers)
+            }
+            precondition(matchesLink() && !matchesLink([sibling: "changed draft"]))
+            precondition(tracked.externalInputs.map(\.normalized) == [sibling.normalized])
+            let copy = directory.appendingPathComponent("copy")
+            try tracked.stageSubmission(at: copy)
+            precondition((try? fm.contentsOfDirectory(atPath: copy.path)) == [mainCopy.name])
+            try "Revised external source".write(to: sibling, atomically: true, encoding: .utf8)
+            precondition(!matchesLink())
+            let stale = directory.appendingPathComponent("stale")
+            precondition((try? tracked.stageSubmission(at: stale)) == nil && !fm.fileExists(atPath: stale.path))
+            print("外部文件变更与打包隔离检查通过")
             let latexRoot = directory.appendingPathComponent("paper.latex")
             try text.write(to: latexRoot, atomically: true, encoding: .utf8)
             precondition(

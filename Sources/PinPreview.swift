@@ -1,7 +1,62 @@
 import AppKit
 
-final class PinImageButton: NSButton {
+final class PinImageButton: NSButton, NSDraggingSource {
+    var beginDragPayload: (() -> (NSImage, ExcerptDragRegistry.Payload)?)?
+    private var downEvent: NSEvent?
+    private var startedDrag = false
+    private var activeToken: String?
+
     override func resetCursorRects() { addCursorRect(visibleRect, cursor: .zoomIn) }
+
+    override func mouseDown(with event: NSEvent) {
+        downEvent = event
+        startedDrag = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !startedDrag, let start = downEvent else { return }
+        let dx = event.locationInWindow.x - start.locationInWindow.x
+        let dy = event.locationInWindow.y - start.locationInWindow.y
+        guard hypot(dx, dy) >= 5 else { return }
+        guard let (image, payload) = beginDragPayload?() else { return }
+        startedDrag = true
+        let (token, item) = ExcerptDragRegistry.pasteboardItem(for: payload)
+        activeToken = token
+        let dragItem = NSDraggingItem(pasteboardWriter: item)
+        let preview = ExcerptDragRegistry.dragImage(from: image)
+        let point = convert(start.locationInWindow, from: nil)
+        let frame = NSRect(
+            x: point.x - preview.size.width / 2,
+            y: point.y - preview.size.height / 2,
+            width: preview.size.width,
+            height: preview.size.height)
+        dragItem.setDraggingFrame(frame, contents: preview)
+        beginDraggingSession(with: [dragItem], event: start, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDrag = startedDrag
+        downEvent = nil
+        startedDrag = false
+        if !wasDrag, let action {
+            sendAction(action, to: target)
+        }
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        if let token = activeToken {
+            ExcerptDragRegistry.clear(token)
+            activeToken = nil
+        }
+    }
 }
 
 /// A peek belongs to the source window. No new window, document or responder

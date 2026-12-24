@@ -267,7 +267,9 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
     private var currentColor: NSColor
     private var currentSubtype: PDFAnnotationSubtype
     private var deleted = false
-    var hasPendingChanges: Bool { !deleted && noteView.string != lastSentContents }
+    var hasPendingChanges: Bool { !deleted && !SourceFile.same(lastSentContents, noteView.string) }
+    var pendingText: String? { hasPendingChanges ? noteView.string : nil }
+    var onDraft: (() -> Void)?
     var onUpdate: ((NSColor, PDFAnnotationSubtype, String) -> Void)?
     var onDelete: (() -> Void)?
     var onClose: (() -> Void)?
@@ -395,6 +397,7 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         noteView.needsDisplay = true
+        onDraft?()
     }
 
     private func chooseSwatch(_ index: Int) {
@@ -425,7 +428,7 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
     func commitContents() {
         guard !deleted else { return }
         let text = noteView.string
-        guard text != lastSentContents else { return }
+        guard !SourceFile.same(lastSentContents, text) else { return }
         lastSentContents = text
         onUpdate?(currentColor, currentSubtype, text)
     }

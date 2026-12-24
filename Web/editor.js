@@ -1,8 +1,8 @@
 import {EditorView,minimalSetup} from 'codemirror'
-import {EditorState,EditorSelection} from '@codemirror/state'
+import {EditorState,EditorSelection,Compartment} from '@codemirror/state'
 import {keymap,lineNumbers,highlightActiveLineGutter,highlightActiveLine,dropCursor,placeholder} from '@codemirror/view'
 import {indentWithTab,undo,redo} from '@codemirror/commands'
-import {syntaxHighlighting,bracketMatching} from '@codemirror/language'
+import {syntaxHighlighting,bracketMatching,syntaxTree} from '@codemirror/language'
 import {search,openSearchPanel,closeSearchPanel,findNext,findPrevious,searchKeymap} from '@codemirror/search'
 import {ink,texLanguage,sourceMarkdown,fileLanguage} from './syntax.js'
 import {autocompletion} from '@codemirror/autocomplete'
@@ -10,13 +10,80 @@ import {sourcePanel,previewFinder} from './find.js'
 import {renderArticle,revealDetails} from './markdown.js'
 import {scrollMap} from './scroll.js'
 import {texCompletionSource,definition} from './texComplete.js'
+import {
+  commitActiveTableDraft,
+  editObject,
+  performTableAction,
+  revealDisclosuresAt,
+  writingExtensions
+} from './writing.js'
+import {inspector} from './writingInspector.js'
+import {tableComposing} from './writingTable.js'
+import {disclosureStateField, restoreDisclosureEffect} from './writingFold.js'
+import {toggleInlineMark,buildTableMarkdown,imagePathRanges} from './writingRanges.js'
+import {createOutlineTracker} from './writingOutline.js'
 import 'katex/dist/katex.min.css'
 
 const send=(type,args={})=>window.webkit.messageHandlers.clio.postMessage({type,...args})
 const el=id=>document.getElementById(id)
 const preview=el('preview'), selectionLayer=el('selectionLayer'), article=preview.querySelector('article'), main=document.querySelector('main')
 const finder=previewFinder(preview,article)
-let session=0, revision=0, fileExtension=''
+let session=0, revision=0, fileExtension='', writingMode=false
+const writingCompartment=new Compartment()
+const outlineTracker=createOutlineTracker(send)
+// Local object inputs are unsaved edits even before blur. Mirror their exact
+// result for native Save/Close, while committing one step to the CM history.
+let hasDraft = false
+function sendDraft(owner,changes,composing = false) {
+  if (owner !== view) return
+  const pending = changes.length > 0 || !!composing
+  if (!hasDraft && !pending) return
+  hasDraft = pending
+  const value = view.state.changes(changes).apply(view.state.doc)
+  send('change',{session,revision:++revision,text:value.toString(),composing:!!composing,line:cursorLine()})
+}
+function commitWritingDraft(keepCellFocus=false, onChange) {
+  const editor = inspector(view)
+  if (editor?.composing) return false
+  const changes = editor?.commit()
+  if (changes) onChange?.(changes)
+  return commitActiveTableDraft(view, keepCellFocus, onChange)
+}
+// Native menus, drops and outline clicks target positions in the displayed
+// document. Committing a draft above the target may move those positions.
+function commitAndMap(from,to=from) {
+  if (!view) return null
+  const length=view.state.doc.length
+  from=Math.min(length,Math.max(0,from))
+  to=Math.min(length,Math.max(from,to ?? from))
+  const ok=commitWritingDraft(false, changes=>{
+    const start=changes.mapPos(from,1)
+    to=from===to ? start : Math.max(start,changes.mapPos(to,-1))
+    from=start
+  })
+  return ok ? {from,to} : null
+}
+const writingCallbacks={
+  onDraft:sendDraft,
+  onLinkOpen:href=>{
+    if(!href) return
+    if(href.startsWith('#')) {
+      if(dirtyPreview) paint()
+      try {
+        const target=el('clio-'+decodeURIComponent(href.slice(1)).toLowerCase())
+        if(target?.dataset.line) {
+          const n=+target.dataset.line
+          jumpToHeading(line(n).from,n)
+        }
+      } catch {}
+    } else send('link',{href})
+  },
+  onContextMenu:info=>send('writingContext',info),
+  onTableContext:info=>send('writingTableContext',info),
+  onImageContext:info=>send('writingImageContext',info),
+  onImageRelocate:info=>send('writingImageRelocate',info),
+  onPasteImage:(from,to)=>send('pasteImage',{from,to})
+}
 let view, kind, linked=true, active='source', paintQueued=false, frame, previous, dirtyPreview=false
 let anchors=[], sourceAnchors=[]
 let suppress={source:null,preview:null}, syncTimer, queued, curve, tex
@@ -55,7 +122,7 @@ function userGesture(name) {
 function focusSource() {
   if(main.dataset.mode==='2') return
   focusPane('source')
-  if(!el('editor').contains(document.activeElement) || !document.activeElement.matches('input')) view.focus()
+  if(!el('editor').contains(document.activeElement) || !document.activeElement.matches('input,textarea,.cm-md-cell-text')) view.focus()
 }
 function focusPreview() {
   if(main.dataset.mode==='0') return
@@ -255,6 +322,14 @@ function bindScroller(node,name) {
     }
     // WebKit already batches DOM scroll events at the rendering step. A
     // second animation frame here can drop an intermediate source position.
+    if(kind==='md') {
+      if(name==='source' && main.dataset.mode!=='2') {
+        const block=view.lineBlockAtHeight(node.scrollTop+36)
+        outlineTracker.updateActive(session,view.state.doc.lineAt(block.from).number)
+      } else if(name==='preview' && main.dataset.mode==='2') {
+        outlineTracker.updateActive(session,lineAtPreview(preview.getBoundingClientRect().top+36))
+      }
+    }
     if(!linked || isEcho(name)) return
     resetSync()
     sync(name)
@@ -290,29 +365,35 @@ function notify(v,changes) {
   curve=null
   const n=v.state.doc.lineAt(v.state.selection.main.head).number
   const info={composing:v.composing,line:n,session,revision:++revision}
-  if(changes && changes.length>64000) {
+  if(!hasDraft && changes && changes.length>64000) {
     const edits=[]
     changes.iterChanges((from,to,_x,_y,insert)=>edits.push([from,to,insert.toString()]))
     if(edits.length<96) Object.assign(info,{edits,base:changes.length,size:changes.newLength})
   }
+  hasDraft=false
   if(!info.edits) info.text=v.state.doc.toString()
   send('change',info)
   if(kind==='md') {
     dirtyPreview=true
+    outlineTracker.schedule(v,session)
     if(!v.composing && main.dataset.mode!=='0' && !paintQueued) {
       paintQueued=true
       painter.port2.postMessage(0)
     }
   }
 }
-function create(text,k,mode,token=0,extension='') {
+function create(text,k,mode,token=0,extension='',writing=false) {
   fileExtension=extension
   cancelRestore()
   session=token
+  hasDraft=false
   revision=0
   resetSync()
+  writingEdgeObserver.disconnect()
   view?.destroy()
+  savedDisclosures=null
   kind=k
+  writingMode=k==='md' && !!writing && mode===0
   finder.close()
   clearSelectionLayer()
   active=mode===2?'preview':'source'
@@ -320,14 +401,16 @@ function create(text,k,mode,token=0,extension='') {
   tex=null
   clearSuppress()
   main.dataset.mode=mode
+  main.dataset.writing=writingMode?'true':'false'
   main.dataset.kind=k
   const ext=[
     minimalSetup, EditorView.lineWrapping, dropCursor(), bracketMatching(),
-    search({top:true,literal:true,createPanel:sourcePanel}),keymap.of([...searchKeymap,indentWithTab]),
+    search({top:true,literal:true,createPanel:v=>sourcePanel(v,vw=>revealDisclosuresAt(vw,vw.state.selection.main.from))}),keymap.of([...searchKeymap,indentWithTab]),
     EditorView.contentAttributes.of({'aria-label':'文档编辑区',spellcheck:'false',autocorrect:'off',autocapitalize:'off'}),
     EditorView.updateListener.of(u=>{
       if(u.selectionSet||u.docChanged)viewChanged()
       if(u.docChanged) notify(u.view,u.changes)
+      else if(kind==='md' && syntaxTree(u.startState)!==syntaxTree(u.state)) outlineTracker.schedule(u.view,session)
       else if(u.geometryChanged) {
         curve=null
         const s=suppress.source
@@ -343,7 +426,8 @@ function create(text,k,mode,token=0,extension='') {
     syntaxHighlighting(ink),
     EditorState.phrases.of({Find:'查找',Replace:'替换','next':'下一个','previous':'上一个'})
   ]
-  if(k==='md') ext.push(highlightActiveLine(),sourceMarkdown(),placeholder('开始写作…'))
+  if(k==='md') ext.push(highlightActiveLine(),sourceMarkdown(),placeholder('开始写作…'),
+    writingCompartment.of(writingMode?writingExtensions(writingCallbacks):[]))
   else ext.push(lineNumbers(),highlightActiveLineGutter(),highlightActiveLine())
   if(k==='txt' && fileLanguage(extension))ext.push(fileLanguage(extension))
   if(k==='tex') {
@@ -355,17 +439,23 @@ function create(text,k,mode,token=0,extension='') {
   }
   view=new EditorView({doc:text,extensions:ext,parent:el('editor')})
   bindScroller(view.scrollDOM,'source')
+  if(k==='md') {
+    writingEdgeObserver.observe(view.contentDOM)
+    writingEdgeObserver.observe(view.scrollDOM)
+    writingEdgeObserver.observe(el('editor'))
+  }
   const mounted=view
   // In a newly attached or background tab WebKit can defer the first
   // animation frame. Resolve the initial font metrics before a jump.
   setTimeout(()=>{if(view===mounted && mounted.scrollDOM.clientWidth)mounted.coordsAtPos(0)},38)
   view.contentDOM.addEventListener('compositionend',()=>{
     const current=view
-    setTimeout(()=>{if(view===current) notify(current)},0)
+    if(current && !current.composing) notify(current)
+    setTimeout(()=>{if(view===current && !current.composing) notify(current)},0)
   })
   if(k==='tex'||k==='md') {
     const locateSource=e=>{
-      if(e.button!==0 || view.composing || (e.type==='dblclick' ? e.metaKey : !e.metaKey)) return
+      if(writingMode || e.button!==0 || view.composing || (e.type==='dblclick' ? e.metaKey : !e.metaKey)) return
       // Use the line under the pointer even if a recent pane resize hasn't
       // reached CodeMirror's height map yet. Coordinates refine the column.
       const row=e.target.closest?.('.cm-line')
@@ -393,6 +483,8 @@ function create(text,k,mode,token=0,extension='') {
     view.contentDOM.addEventListener('dblclick',locateSource)
   }
   dirtyPreview=k==='md'
+  outlineTracker.reset()
+  if(k==='md') outlineTracker.flush(view,session,true)
   if(mode!==0) paint()
 }
 function jump(n,select=true) {
@@ -417,44 +509,260 @@ function locate(p) {
   if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
     p.animate([{backgroundColor:'var(--selected)'},{backgroundColor:'transparent'}],{duration:720})
 }
-function toggleMode(n) {
+let anchorRestoreToken=0
+// Align the visible content rather than the inter-block space measured by CM.
+function writingRowTop(row) {
+  return row.getBoundingClientRect().top + (parseFloat(getComputedStyle(row).paddingTop) || 0)
+}
+function captureSwitchAnchor(fromMode,fromWriting) {
+  if(!view) return null
+  const scroller=view.scrollDOM
+  const inPreview=fromMode===2 || (fromMode===1 && active==='preview')
+  const host=inPreview?preview:scroller
+  if(host.scrollTop<=1) return {line:1,pos:0,offsetY:0,fromTop:true}
+  const top=host.getBoundingClientRect().top
+  if(inPreview) {
+    // anchorIndex expects a TRUE prefix. Testing bottom >= target selected
+    // the very first or the very last chapter of long documents.
+    const i=anchorIndex(a=>a.node.getBoundingClientRect().top<=top+32,anchors)
+    let a=anchors[Math.max(0,i-1)]
+    if(a && a.node.getBoundingClientRect().bottom<top && i<anchors.length) a=anchors[i]
+    if(!a) return null
+    return {line:a.line,pos:line(a.line).from,offsetY:a.node.getBoundingClientRect().top-top}
+  }
+  // Use the actual visible paragraph, even when the caret has been left on
+  // another page. A signed offset retains progress in long wrapped paragraphs.
+  if(fromWriting) {
+    for(const child of view.contentDOM.children) {
+      if(child.matches('.cm-gap,.cm-md-blank,.cm-md-setext-mark,.cm-md-details-close')) continue
+      const rect=child.getBoundingClientRect()
+      if(!rect.height || rect.bottom<=top+24) continue
+      const pos=view.posAtDOM(child,0)
+      return {line:view.state.doc.lineAt(pos).number,pos,offsetY:writingRowTop(child)-top}
+    }
+  }
+  const block=view.lineBlockAtHeight(scroller.scrollTop+32-view.documentPadding.top)
+  const head=view.state.selection.main.head
+  const coords=view.coordsAtPos(head)
+  const pos=coords && coords.top>=top && coords.bottom<=top+host.clientHeight ? head : block.from
+  return {line:view.state.doc.lineAt(pos).number,pos,
+    offsetY:view.lineBlockAt(pos).top+view.documentPadding.top-scroller.scrollTop}
+}
+function restoreSwitchAnchor(anchor,toMode) {
+  if(!anchor || !view) return
+  const token=++anchorRestoreToken, current=view
+  if(toMode===2) {
+    const node=anchors[Math.max(0,anchorIndex(a=>a.line<=anchor.line,anchors)-1)]?.node
+    if(!node) return
+    // WebKit truncates fractional scroll offsets. Round the displacement
+    // symmetrically in both directions to prevent drift across round trips.
+    const delta=node.getBoundingClientRect().top-preview.getBoundingClientRect().top-anchor.offsetY
+    preview.scrollTop=anchor.fromTop ? 0 : preview.scrollTop+Math.round(delta)
+    silence('preview',200,preview.scrollTop)
+    return
+  }
+  const host=current.scrollDOM
+  if(anchor.fromTop) {
+    host.scrollTop=0
+    silence('source',200,0)
+    return
+  }
+  const pos=Math.min(current.state.doc.length,Math.max(0,anchor.pos))
+  // First ask CM to materialize the right viewport. Do not set the selection
+  // or derive a pixel offset from the old (hidden) editor's height map.
+  current.dispatch({effects:EditorView.scrollIntoView(pos,{y:'start',yMargin:Math.max(0,anchor.offsetY)})})
+  // Finish CM's pending scroll first. Writing scrollTop from requestMeasure
+  // would otherwise race the final scrollTarget applied *after* its writes.
+  const align=()=>{
+    if(view!==current || token!==anchorRestoreToken || !host.clientHeight) return
+    current.coordsAtPos(pos)
+    if(pos<current.viewport.from || pos>current.viewport.to) return
+    const dom=current.domAtPos(pos)
+    let row=dom.node
+    if(row===current.contentDOM) row=row.childNodes[dom.offset]
+    while(row && row.parentNode!==current.contentDOM) row=row.parentNode
+    if(!row?.getBoundingClientRect || row.classList.contains('cm-gap')) return
+    const rowTop=writingMode ? writingRowTop(row) : row.getBoundingClientRect().top
+    const delta=rowTop-host.getBoundingClientRect().top-anchor.offsetY
+    if(Math.abs(delta)>=.5) host.scrollTop-=Math.round(-delta)
+    silence('source',200,host.scrollTop)
+  }
+  align()
+  requestAnimationFrame(align)
+}
+let savedDisclosures=null
+function foldChoices() {
+  if(writingMode) {
+    const field=view.state.field(disclosureStateField)
+    return new Map(field.disclosures.map(d=>[view.state.doc.lineAt(d.openFrom).number,field.openSet.has(d.openFrom)]))
+  }
+  if(main.dataset.mode==='0') return savedDisclosures?.doc===view.state.doc ? savedDisclosures.choices : null
+  return new Map([...article.querySelectorAll('details[data-line]')].map(el=>[+el.dataset.line,el.open]))
+}
+function setPresentation(n,writing) {
+  if(view && !commitWritingDraft()) {
+    document.activeElement?.blur()
+    if(!commitWritingDraft()) return
+  }
   cancelRestore()
   sendView()
+  const old=Number(main.dataset.mode)
+  const oldWriting=writingMode
+  const nextWriting=kind==='md' && !!writing && n===0
+  const anchor=captureSwitchAnchor(old,oldWriting)
+  const folds=kind==='md' && (oldWriting!==nextWriting || old===0 || n===0) ? foldChoices() : null
+  savedDisclosures=!nextWriting && n===0 && folds?.size ? {doc:view.state.doc, choices:folds} : null
   if(n===0) finder.close()
   if(n===2) closeSearchPanel(view)
-  const old=main.dataset.mode
   main.dataset.mode=n
+  main.dataset.writing=nextWriting?'true':'false'
+  if(nextWriting!==writingMode) {
+    writingMode=nextWriting
+    if(view && kind==='md') {
+      view.dispatch({effects:writingCompartment.reconfigure(writingMode?writingExtensions(writingCallbacks):[])})
+      if(writingMode && folds?.size) view.dispatch({effects:restoreDisclosureEffect.of(folds)})
+    }
+  }
   if(n===2) active='preview'
   if(n===0) {
     active='source'
     clearSelectionLayer()
   } else {
     if(dirtyPreview && !view.composing) paint()
+    if(folds?.size) {
+      for(const el of article.querySelectorAll('details[data-line]'))
+        if(folds.has(+el.dataset.line)) el.open=folds.get(+el.dataset.line)
+      refreshAnchors()
+    }
     scheduleSelectionPaint()
   }
   view.requestMeasure()
-  if(!linked||n!==1) {
-    if(old==='0'&&n!==0)preview.scrollTop=lastPreview
-    if(old==='2'&&n!==2)view.scrollDOM.scrollTop=lastSource
+  if(anchor) restoreSwitchAnchor(anchor,n)
+  else if(!linked||n!==1) {
+    if(old===0&&n!==0)preview.scrollTop=lastPreview
+    if(old===2&&n!==2)view.scrollDOM.scrollTop=writingMode?lastWriting:lastSource
   }
   if(n===1) requestSync(active,true)
 }
+function toggleMode(n) {
+  setPresentation(n,false)
+}
 function format(name) {
-  const {from,to}=view.state.selection.main
-  const before=view.state.sliceDoc(from,to)
-  const [left,right]=name==='bold'?['**','**']:name==='italic'?['*','*']:['[','](https://)']
-  const str=before || (name==='insertLink'?'链接文字':'')
-  let undoFormat=name!=='insertLink' && from>=left.length && view.state.sliceDoc(from-left.length,from)===left && view.state.sliceDoc(to,to+right.length)===right
-  if(name==='italic' && undoFormat && from>=2 && view.state.sliceDoc(from-2,from)==='**' && view.state.sliceDoc(to,to+2)==='**') {
-    undoFormat=from>=3 && view.state.sliceDoc(from-3,from)==='***' && view.state.sliceDoc(to,to+3)==='***'
+  if(!view || !commitWritingDraft()) return
+  if(writingMode && ['insertLink','inlineMath','displayMath'].includes(name)) {
+    editObject(view,name)
+    return
   }
-  const start=undoFormat ? from-left.length : from
-  const anchor=undoFormat ? start : from+left.length
-  const selection=name==='insertLink' && before ?
-    EditorSelection.range(anchor+str.length+2,anchor+str.length+10):EditorSelection.range(anchor,anchor+str.length)
-  view.dispatch({changes:{from:start,to:undoFormat?to+right.length:to,insert:undoFormat?before:left+str+right},
-    selection,scrollIntoView:true,userEvent:'input'})
+  if(name==='bold') {
+    view.dispatch({...toggleInlineMark(view.state,'**','__'),scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='italic') {
+    view.dispatch({...toggleInlineMark(view.state,'*','_'),scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='strike') {
+    view.dispatch({...toggleInlineMark(view.state,'~~'),scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='inlineCode') {
+    view.dispatch({...toggleInlineMark(view.state,'`'),scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='insertLink') {
+    const {from,to}=view.state.selection.main
+    const before=view.state.sliceDoc(from,to)
+    {
+      const str=before||'链接文字'
+      const selection=before ? EditorSelection.range(from+str.length+3,from+str.length+11) : EditorSelection.range(from+1,from+1+str.length)
+      view.dispatch({changes:{from,to,insert:`[${str}](https://)`},selection,scrollIntoView:true,userEvent:'input'})
+    }
+    view.focus(); return
+  }
+  if(name==='inlineMath') {
+    const {from,to}=view.state.selection.main
+    const sel=view.state.sliceDoc(from,to)
+    view.dispatch({changes:{from,to,insert:`$${sel}$`},selection:{anchor:from+1,head:from+1+sel.length},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='displayMath') {
+    const {from,to}=view.state.selection.main
+    const sel=view.state.sliceDoc(from,to)
+    const l=view.state.doc.lineAt(from)
+    const lead=l.text.trim() && from>l.from ? '\n\n' : (from===0 ? '' : '\n')
+    const insert=`${lead}$$\n${sel||' '}\n$$\n`
+    const caret=from+lead.length+3
+    view.dispatch({changes:{from,to,insert},selection:{anchor:caret,head:caret+(sel?sel.length:1)},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='taskList') {
+    const l=view.state.doc.lineAt(view.state.selection.main.from)
+    view.dispatch({changes:{from:l.from,to:l.from,insert:'- [ ] '},selection:{anchor:l.from+6},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='codeBlock') {
+    const {from,to}=view.state.selection.main
+    const sel=view.state.sliceDoc(from,to)
+    const lead=from===0 ? '' : '\n\n'
+    const insert=`${lead}\`\`\`\n${sel}\n\`\`\`\n`
+    const caret=from+lead.length+4
+    view.dispatch({changes:{from,to,insert},selection:{anchor:caret,head:caret+sel.length},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='quote') {
+    const l=view.state.doc.lineAt(view.state.selection.main.from)
+    view.dispatch({changes:{from:l.from,to:l.from,insert:'> '},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='bulletList') {
+    const l=view.state.doc.lineAt(view.state.selection.main.from)
+    view.dispatch({changes:{from:l.from,to:l.from,insert:'- '},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(name==='orderedList') {
+    const l=view.state.doc.lineAt(view.state.selection.main.from)
+    view.dispatch({changes:{from:l.from,to:l.from,insert:'1. '},scrollIntoView:true,userEvent:'input'})
+    view.focus(); return
+  }
+  if(/^heading[1-6]$/.test(name)) {
+    const level=Number(name.slice(7))
+    const l=view.state.doc.lineAt(view.state.selection.main.from)
+    const stripped=l.text.replace(/^ {0,3}#{1,6}[ \t]+/,'')
+    const insert='#'.repeat(level)+' '+stripped
+    view.dispatch({changes:{from:l.from,to:l.to,insert},scrollIntoView:true,userEvent:'input'})
+    view.focus()
+  }
+}
+function insertTable(cols,rows) {
+  if(!view || !commitWritingDraft()) return
+  const pos=view.state.selection.main.from
+  const l=view.state.doc.lineAt(pos)
+  const md=buildTableMarkdown(cols,rows)
+  const lead=l.text.trim() ? '\n\n' : ''
+  const insert=lead+md+'\n\n'
+  const firstCell=l.to+lead.length+2
+  view.dispatch({changes:{from:l.to,to:l.to,insert},selection:{anchor:firstCell,head:firstCell+2},scrollIntoView:true,userEvent:'input'})
   view.focus()
+}
+function jumpToHeading(from,lineNum) {
+  const targetRange=commitAndMap(from)
+  if(!targetRange) return
+  cancelRestore()
+  if(main.dataset.mode==='2') {
+    if(dirtyPreview) paint()
+    const target=article.querySelector(`[data-line="${lineNum}"]`)
+    if(target) locate(target)
+    return
+  }
+  const pos=targetRange.from
+  revealDisclosuresAt(view,pos)
+  silence('source',320)
+  view.dispatch({
+    selection:{anchor:pos},
+    effects:EditorView.scrollIntoView(pos,{y:'start',yMargin:28})
+  })
+  view.focus()
+  if(main.dataset.mode==='1' && linked) requestSync('source',true)
 }
 
 function setZoom(pane,value) {
@@ -469,7 +777,8 @@ function bindPinch(node,pane) {
     if(!e.ctrlKey) return
     e.preventDefault()
     const factor=Math.max(0.75,Math.min(1.35,Math.exp(-e.deltaY*0.01)))
-    send('zoom',{pane,factor})
+    const target=pane==='source' && writingMode ? 'preview' : pane
+    send('zoom',{pane:target,factor})
   },{passive:false})
 }
 bindPinch(el('editor'),'source')
@@ -547,9 +856,10 @@ function availableWidth() {
 }
 function setReadingWidth(width) {
   readingWidth=width
-  if(width) preview.style.setProperty('--reading-width',width+'px')
-  else preview.style.removeProperty('--reading-width')
+  if(width) main.style.setProperty('--reading-width',width+'px')
+  else main.style.removeProperty('--reading-width')
   curve=null
+  view?.requestMeasure()
 }
 function resizeText(width) {
   if(width===readingWidth) return
@@ -602,6 +912,55 @@ const edgeObserver=new ResizeObserver(()=>{
 })
 edgeObserver.observe(edges)
 edgeObserver.observe(preview)
+const writingEdges=el('writingEdges'), writingHandle=el('writingHandle')
+// Match the text edges even with permanent scroll bars or a find panel.
+function writingAvailableWidth() {
+  const host=view.scrollDOM, style=getComputedStyle(host)
+  return Math.floor(host.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight))
+}
+const writingEdgeObserver=new ResizeObserver(()=>{
+  if(!writingMode || !view?.scrollDOM.clientWidth) return
+  const text=view.contentDOM.getBoundingClientRect(), host=el('editor').getBoundingClientRect()
+  const scroll=view.scrollDOM.getBoundingClientRect(), max=writingAvailableWidth()
+  if(!max || !text.width) return
+  Object.assign(writingEdges.style,{left:text.left-host.left+'px',width:text.width+'px',
+    top:scroll.top-host.top+'px',height:scroll.height+'px'})
+  writingHandle.setAttribute('aria-valuenow',Math.min(100,Math.round(text.width/max*100)))
+  writingHandle.setAttribute('aria-valuetext',text.width<max-1 ? Math.round(text.width)+'像素' : '铺满')
+})
+function resizeWriting(width) {
+  const w=width>=writingAvailableWidth()-1 ? 0 : Math.max(160,Math.round(width))
+  if(w===readingWidth) return
+  const anchor=captureSwitchAnchor(0,true)
+  setReadingWidth(w)
+  if(!anchor?.fromTop) restoreSwitchAnchor(anchor,0)
+  viewChanged()
+}
+let resizingWriting=null
+writingHandle.onpointerdown=e=>{
+  if(e.button!==0 || resizingWriting || !writingMode) return
+  e.preventDefault()
+  writingHandle.setPointerCapture(e.pointerId)
+  resizingWriting={x:e.clientX,width:view.contentDOM.clientWidth}
+  document.body.classList.add('measuring')
+}
+writingHandle.onpointermove=e=>{
+  if(resizingWriting && writingHandle.hasPointerCapture(e.pointerId))
+    resizeWriting(resizingWriting.width+2*(e.clientX-resizingWriting.x))
+}
+writingHandle.onlostpointercapture=()=>{
+  resizingWriting=null
+  document.body.classList.remove('measuring')
+  sendView()
+}
+writingHandle.ondblclick=()=>{resizeWriting(Infinity);sendView()}
+writingHandle.onkeydown=e=>{
+  if(e.key==='ArrowLeft' || e.key==='ArrowRight')
+    resizeWriting(view.contentDOM.clientWidth+(e.key==='ArrowLeft'?-1:1)*(e.shiftKey?80:16))
+  else if(e.key==='Enter' || e.key==='Home') resizeWriting(Infinity)
+  else return
+  e.preventDefault()
+}
 
 function nextMatch(direction) {
   if(!finder.bar.hidden && active==='preview') finder.step(direction)
@@ -609,6 +968,7 @@ function nextMatch(direction) {
   else (direction>0?findNext:findPrevious)(view)
 }
 function command(action) {
+  if(['undo','redo','find','jump'].includes(action) && !commitWritingDraft()) return
   switch(action) {
   case 'find': finder.close(); openSearchPanel(view);break
   case 'findPreview': closeSearchPanel(view); finder.open();break
@@ -621,15 +981,22 @@ function command(action) {
     break
   case 'focus':focusSource();break
   case 'focusPreview':focusPreview();break
-  case 'bold':case 'italic':case 'insertLink':if(kind==='md') format(action);break
+  case 'bold':case 'italic':case 'strike':case 'inlineCode':case 'insertLink':
+  case 'inlineMath':case 'displayMath':case 'taskList':case 'codeBlock':
+  case 'quote':case 'bulletList':case 'orderedList':
+  case 'heading1':case 'heading2':case 'heading3':case 'heading4':case 'heading5':case 'heading6':
+    if(kind==='md') format(action);break
   }
 }
+function inputComposing() {
+  return view?.composing || inspector(view)?.composing || tableComposing(view)
+}
 function matchesRevision(expected,version) {
-  return !!view && !view.composing && session===expected && revision===version
+  return !!view && !hasDraft && !inputComposing() && session===expected && revision===version
 }
 // Keep only positions and split proportions in the native document record.
 // No source text, HTML or selections are sent with these updates.
-let lastSource=0, lastPreview=0, lastCursor=0, stateTimer, restoring=0, restoreSequence=0
+let lastSource=0, lastPreview=0, lastWriting=0, lastCursor=0, stateTimer, restoring=0, restoreSequence=0
 function viewChanged() {
   if(!view || restoring || stateTimer!=null)return
   stateTimer=setTimeout(()=>{
@@ -640,15 +1007,20 @@ function viewChanged() {
 function sendView() {
   if(!view || restoring)return
   const src=view.scrollDOM
-  if(src.clientHeight)lastSource=src.scrollTop
+  if(src.clientHeight) {
+    if(writingMode) lastWriting=src.scrollTop
+    else lastSource=src.scrollTop
+  }
   if(preview.clientHeight)lastPreview=preview.scrollTop
   lastCursor=view.state.selection.main.head
-  send('position',{session,cursor:lastCursor,source:lastSource,preview:lastPreview,readingWidth,
+  send('position',{session,cursor:lastCursor,source:lastSource,preview:lastPreview,writing:lastWriting,readingWidth,
     split:parseFloat(main.style.getPropertyValue('--split'))||50})
 }
-function resumeView(cursor,sourceY,previewY,percent,width=0) {
+function resumeView(cursor,sourceY,previewY,percent,width=0,writingY=0) {
+  if(!commitWritingDraft()) return
   lastSource=sourceY
   lastPreview=previewY
+  lastWriting=writingY
   lastCursor=Math.min(view.state.doc.length,Math.max(0,cursor))
   main.style.setProperty('--split',percent+'%')
   drag.setAttribute('aria-valuenow',Math.round(percent))
@@ -662,7 +1034,7 @@ function resumeView(cursor,sourceY,previewY,percent,width=0) {
   function place() {
     if(current!==view||restoring!==ticket)return
     resetSync()
-    if(current.scrollDOM.clientHeight)current.scrollDOM.scrollTop=lastSource
+    if(current.scrollDOM.clientHeight)current.scrollDOM.scrollTop=writingMode?lastWriting:lastSource
     if(preview.clientHeight)preview.scrollTop=lastPreview
   }
   place()
@@ -678,6 +1050,7 @@ function resumeView(cursor,sourceY,previewY,percent,width=0) {
   },90)
 }
 function cancelRestore() {
+  anchorRestoreToken++
   if(!restoring)return
   restoring=0
   resetSync()
@@ -1013,8 +1386,99 @@ new ResizeObserver(()=>{
   if(kind==='md' && main.dataset.mode!=='0')send('previewBounds',mdRect())
 }).observe(preview)
 
+const dropCaret=el('dropCaret')
+function dropOffsetAt(x,y) {
+  if(!view) return 0
+  const pos=view.posAtCoords({x,y},false)
+  return pos!=null ? pos : view.state.doc.length
+}
+function showDropCaret(x,y) {
+  if(!view || !dropCaret) return -1
+  const pos=dropOffsetAt(x,y)
+  const hostRect=el('editor').getBoundingClientRect()
+  const coords=view.coordsAtPos(Math.min(pos,view.state.doc.length))
+  if(coords && hostRect.width) {
+    dropCaret.style.top=Math.round(Math.max(4,Math.min(hostRect.height-4,coords.top-hostRect.top)))+'px'
+    dropCaret.style.display='block'
+  }
+  return pos
+}
+function finishDropCaret(x,y) {
+  const pos=dropOffsetAt(x,y)
+  clearDropCaret()
+  return pos
+}
+function clearDropCaret() {
+  if(dropCaret) dropCaret.style.display='none'
+}
+function insertSnippetAt(offset,replaceTo,markdown) {
+  if(!view) return
+  const hasOffset=offset!=null && offset>=0
+  const target=hasOffset ? commitAndMap(offset,replaceTo) : commitWritingDraft() && view.state.selection.main
+  if(!target) return
+  const {from,to}=target, doc=view.state.doc
+  const l=doc.lineAt(from)
+  const beforeText=doc.sliceString(l.from,from)
+  const afterText=doc.sliceString(to,doc.lineAt(to).to)
+  const needLead=beforeText.trim().length>0 ? '\n\n' : (from>0 && doc.sliceString(from-1,from)!=='\n' ? '\n' : '')
+  const needTrail=afterText.trim().length>0 ? '\n\n' : (to<doc.length && doc.sliceString(to,to+1)!=='\n' ? '\n' : '')
+  const insert=needLead+markdown+needTrail
+  const nextPos=from+insert.length
+  view.dispatch({changes:{from,to,insert},selection:{anchor:nextPos},scrollIntoView:true,userEvent:'input'})
+  view.focus()
+}
+function replaceRangeText(from,to,text) {
+  const target=commitAndMap(from,to)
+  if(!target) return
+  view.dispatch({changes:{...target,insert:text},selection:{anchor:target.from+text.length},scrollIntoView:true,userEvent:'input'})
+  view.focus()
+}
+
 window.clio={
-  startShot,prepareShot,finishShot,selectionInfo,resumeView,sendView,
+  startShot,prepareShot,finishShot,selectionInfo,resumeView,sendView,setPresentation,
+  insertTable,jumpToHeading,insertSnippetAt,replaceRangeText,
+  showDropCaret,finishDropCaret,clearDropCaret,
+  tableAction(tableFrom,action,rowIdx,colIdx,arg) {
+    const target=commitAndMap(tableFrom)
+    return !!target && performTableAction(view,target.from,action,rowIdx,colIdx,arg)
+  },
+  revealSource(offset) {
+    const target=commitAndMap(offset)
+    if(!target) return
+    const pos=target.from
+    view.dispatch({selection:{anchor:pos},effects:EditorView.scrollIntoView(pos,{y:'center'})})
+    view.focus()
+  },
+  async flushWhenReady(token,images) {
+    if(!view || session!==token) return null
+    if(inputComposing()) {
+      // Let the IME finish the candidate instead of saving the pre-edit text.
+      // The final input event may follow compositionend in the same turn.
+      await new Promise(resolve=>{
+        const finish=()=>{
+          document.removeEventListener('compositionend',finish,true)
+          clearTimeout(timer)
+          setTimeout(resolve,0)
+        }
+        const timer=setTimeout(finish,15000)
+        document.addEventListener('compositionend',finish,true)
+      })
+    }
+    if(!view || session!==token || inputComposing()) return null
+    return window.clio.flushInput(token,images)
+  },
+  flushInput(expectedSession,includeImages=false) {
+    if(!view || (expectedSession!=null && session!==expectedSession)) return null
+    if(!commitWritingDraft(true)) return null
+    if(view.composing) {
+      const hadFocus=view.hasFocus
+      view.contentDOM.blur()
+      if(hadFocus) view.contentDOM.focus({preventScroll:true})
+    }
+    const text=view.state.doc.toString()
+    const images=includeImages && kind==='md' && text.includes('![') ? imagePathRanges(view.state) : []
+    return {session,revision:++revision,text,images,composing:!!view.composing}
+  },
   shotValid:(top,v)=>v===revision && Math.abs(preview.scrollTop-top)<1,
   matchesRevision,
   resend(){notify(view)},
@@ -1026,8 +1490,9 @@ window.clio={
     const {head,anchor}=view.state.selection.main
     const focused=view.hasFocus, pane=active
     const ticket=++diskRestoreTicket
+    const preserveWriting=writingMode
     resetSync()
-    create(text,kind,Number(main.dataset.mode),session+1,fileExtension)
+    create(text,kind,Number(main.dataset.mode),session+1,fileExtension,preserveWriting)
     const current=view, clamp=n=>Math.min(n,current.state.doc.length)
     current.dispatch({selection:{head:clamp(head),anchor:clamp(anchor)}})
     active=pane
@@ -1047,6 +1512,7 @@ window.clio={
     return true
   },
   async preparePrint() {
+    commitWritingDraft()
     if(dirtyPreview) paint()
     const images=Array.from(article.querySelectorAll('img'))
     const waitImage=image=>{
@@ -1073,14 +1539,17 @@ window.clio={
   texIndex(data){texIdx=data||{labels:[],cites:[]}},
   link(flag){linked=flag; clearSuppress(); if(!flag) resetSync()},
   append(text) {
+    if(!commitWritingDraft()) return
     const pos=view.state.doc.length
     view.dispatch({changes:{from:pos,insert:text},selection:{anchor:pos+text.length},scrollIntoView:true})
   },
   updateAssets() {
-    for(const img of article.querySelectorAll('img')) {
-      const url=new URL(img.src)
-      url.searchParams.set('v',Date.now())
-      img.src=url.href
+    for(const img of document.querySelectorAll('article img, .cm-md-image-wrap img')) {
+      try {
+        const url=new URL(img.src)
+        url.searchParams.set('v',Date.now())
+        img.src=url.href
+      } catch {}
     }
   },
   getText(){return view.state.doc.toString()}

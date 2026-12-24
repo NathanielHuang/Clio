@@ -1,6 +1,36 @@
 import AppKit
 import PDFKit
 
+// Keep just the page under the pointer. Bucketing in PDF coordinates means
+// resizing or zooming does not invalidate the index.
+struct HoverLinks {
+    private weak var page: PDFPage?
+    private var bands = [[PDFAnnotation]]()
+    private var origin: CGFloat = 0
+    private var step: CGFloat = 1
+
+    private func band(_ y: CGFloat) -> Int {
+        Int(max(0, min(31, floor((y - origin) / step))))
+    }
+
+    mutating func link(at point: CGPoint, on next: PDFPage) -> PDFAnnotation? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        if page !== next {
+            page = next
+            let box = next.bounds(for: .cropBox)
+            origin = box.minY.isFinite ? box.minY : 0
+            step = box.height.isFinite ? max(1, box.height / 32) : 1
+            bands = Array(repeating: [], count: 32)
+            for link in next.annotations.reversed() where link.type == "Link" {
+                let rect = link.bounds
+                guard !rect.isEmpty, rect.minY.isFinite, rect.maxY.isFinite else { continue }
+                for row in band(rect.minY)...band(rect.maxY) { bands[row].append(link) }
+            }
+        }
+        return bands[band(point.y)].first { $0.bounds.contains(point) }
+    }
+}
+
 struct ReadingReference {
     let title: String
     let rect: CGRect
@@ -74,7 +104,8 @@ final class SelectionBar: Surface {
     private let underline = Tool("underline", "", "下划线") {}
     private let strike = Tool("strikethrough", "", "删除线") {}
     private let note = Tool("text.bubble", "", "添加便签") {}
-    private let rule = separator(true)
+    // SelectionBar measures and places every item itself.
+    private let rule = Surface(dividerTone)
     let pin = Tool("pin", "", "固定选区  ⇧⌘P") {}
     let excerpt = Tool("quote.opening", "", "摘录到笔记  ⇧⌘M") {}
 
@@ -303,9 +334,7 @@ extension Reader {
         }
         let pagePoint = pdf.convert(point, to: p)
         guard
-            let link = p.annotations.reversed().first(where: {
-                $0.type == "Link" && $0.bounds.contains(pagePoint)
-            }),
+            let link = hoverLinks.link(at: pagePoint, on: p),
             let dest = (link.action as? PDFActionGoTo)?.destination ?? link.destination,
             let target = dest.page
         else {

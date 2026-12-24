@@ -64,7 +64,14 @@ extension Document {
         panel.nameFieldStringValue = product.root.stem + ".zip"
         panel.prompt = "打包工程"
         panel.directoryURL = sample ? nil : product.directory
-        panel.message = "共\(list.count)个文件，仅包含工程目录内的依赖。"
+        let outside = product.inputs.externalInputs
+        panel.message = outside.isEmpty
+            ? "共\(list.count)个文件，仅包含工程目录内的依赖。"
+            : "共\(list.count)个文件，另有\(outside.count)个工程外依赖不会打包。"
+        if !outside.isEmpty {
+            list.append("\n未打包的工程外依赖")
+            list += outside.map { ($0.normalized.path as NSString).abbreviatingWithTildeInPath }
+        }
         let visible = desk.window.screen?.visibleFrame ?? WindowLayout.visible
         panel.accessoryView = WindowLayout.details(
             list.joined(separator: "\n"),

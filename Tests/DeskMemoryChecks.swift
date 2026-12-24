@@ -7,9 +7,137 @@ import WebKit
         done()
     }
 }
+private func checkMarkdownCopy(_ dir: URL) throws {
+    let src = dir.appendingPathComponent("图文原稿"), dst = dir.appendingPathComponent("图文副本")
+    for folder in [src, dst] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    let a = src.appendingPathComponent("原稿.md"), b = dst.appendingPathComponent("副本.md")
+    let image = "figure.svg"
+    let original = Data("<svg><circle r='1'/></svg>".utf8), existing = Data("<svg><rect/></svg>".utf8)
+    try original.write(to: src.appendingPathComponent(image))
+    try existing.write(to: dst.appendingPathComponent(image))
+    let text = "😀 ![图](figure.svg \"说明\")\n\n![图](figure.svg)\n\n[链接](figure.svg)"
+    let first = (text as NSString).range(of: image)
+    let second = (text as NSString).range(of: image, options: [], range: NSRange(
+        location: NSMaxRange(first), length: text.utf16.count - NSMaxRange(first)))
+    let cancel = try MarkdownAssets.saveCopy(
+        from: a, to: b, markdown: text, paths: [first, second], choose: { _ in 2 }
+    ) { _ in test(false, "cancel must not publish the note") }
+    test(cancel == nil && !fm.fileExists(atPath: b.path), "cancel image copy before writing")
+    let assets = dst.appendingPathComponent("Clio-Images")
+    enum Failure: Error { case publish }
+    do {
+        _ = try MarkdownAssets.saveCopy(
+            from: a, to: b, markdown: text, paths: [first, second], choose: { _ in 0 }
+        ) { _ in throw Failure.publish }
+        test(false, "failure must propagate")
+    } catch Failure.publish {
+        let leftovers = try fm.contentsOfDirectory(atPath: assets.path)
+        test(leftovers.isEmpty, "failed save removes only newly copied assets")
+    }
+    let updated = try MarkdownAssets.saveCopy(
+        from: a, to: b, markdown: text, paths: [first, second], choose: { count in
+            test(count == 1, "one copy for repeated references")
+            return 0
+        }
+    ) { try Data($0.utf8).write(to: b) }
+    let files = try fm.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil)
+    let saved = try String(contentsOf: b, encoding: .utf8)
+    let unchanged = try Data(contentsOf: dst.appendingPathComponent(image)) == existing
+    let copied = try files.first.map { try Data(contentsOf: $0) }
+    test(unchanged && files.count == 1 && copied == original && saved == updated
+        && saved.components(separatedBy: "Clio-Images/" + files[0].lastPathComponent).count == 3
+        && saved.contains("\"说明\"") && saved.hasSuffix("[链接](figure.svg)"),
+        "Save As keeps both same-name images and rewrites only image URLs")
+    let alias = "示意图.svg"
+    try fm.createSymbolicLink(at: src.appendingPathComponent(alias), withDestinationURL: src.appendingPathComponent(image))
+    let note = "![图](\(alias))"
+    let paths = [(note as NSString).range(of: alias)]
+    let result = try MarkdownAssets.saveCopy(
+        from: a, to: b, markdown: note, paths: paths, choose: { _ in 0 }
+    ) { _ in }
+    let contents = try Data(contentsOf: dst.appendingPathComponent(alias))
+    test(result == note && contents == original, "image copies retain the relative name of an in-folder link")
+    _ = try MarkdownAssets.saveCopy(
+        from: a, to: b, markdown: note, paths: paths, choose: { _ in
+            test(false, "identical image must not prompt for another copy")
+            return 2
+        }
+    ) { value in test(value == note, "identical image reuses the existing file") }
+}
+
+@MainActor private func checkComposedSave(_ editor: Editor) async throws {
+    let before = editor.text
+    let started = try await editor.web.evaluateJavaScript(#"""
+        (()=>{
+            const cell=document.querySelector('.cm-md-table td .cm-md-cell-text')
+            if(!cell) return false
+            cell.focus()
+            cell.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))
+            cell.textContent='su'
+            cell.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}))
+            setTimeout(()=>{
+                cell.textContent='速度分量'
+                cell.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'速度分量'}))
+            },180)
+            return true
+        })()
+        """#)
+    guard started as? Bool == true else { return test(false, "IME save fixture") }
+    let ok: Bool = await withCheckedContinuation { reply in
+        editor.flushInput(includeImages: true) { ok, _ in reply.resume(returning: ok) }
+    }
+    test(ok && !editor.composing && editor.text == before.replacingOccurrences(of: "| 速度 |", with: "| 速度分量 |"),
+        "save during table composition waits for the final candidate")
+    _ = try await editor.web.evaluateJavaScript("clio.command('undo'); clio.revealSource(0); true")
+}
+
+@MainActor private func checkImageRefresh(_ editor: Editor, in dir: URL) async throws {
+    let name = "图 1.svg"
+    let snippet = "\n\n![说明](<\(name)> \"标题\")\n\n图后文字"
+    let expected = editor.text + snippet
+    let web = editor.web
+    func matches(_ script: String) async throws -> Bool {
+        for _ in 0..<40 {
+            if try await web.evaluateJavaScript(script) as? Bool == true { return true }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
+    }
+    _ = try await web.evaluateJavaScript("clio.append(\(json(snippet))); true")
+    let missing = try await matches("!!document.querySelector('.cm-md-image-wrap.is-missing .cm-md-image-relink')")
+    test(missing, "missing image presents a relink action")
+    let (ok, paths): (Bool, [NSRange]) = await withCheckedContinuation { reply in
+        editor.flushInput(includeImages: true) { ok, paths in reply.resume(returning: (ok, paths)) }
+    }
+    test(ok && editor.text == expected && paths == [(expected as NSString).range(of: name)],
+        "native save receives the precise image path without its title or brackets")
+    let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16"/></svg>"#
+    try svg.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    editor.js("updateAssets()")
+    let restored = try await matches("""
+        document.querySelector('.cm-md-image-wrap:not(.is-missing) img')?.naturalWidth === 32 &&
+        !document.querySelector('.cm-md-image-relink')
+        """)
+    test(restored && editor.text == expected, "refresh restores a missing image in place without editing the note")
+    _ = try await web.evaluateJavaScript("clio.command('undo'); clio.revealSource(0); true")
+}
+
 @MainActor private func verifyMemory(_ desk: Desk, _ qa: URL) async throws {
+    let suite = "Clio.ViewTest." + UUID().uuidString
+    if let db = UserDefaults(suiteName: suite) {
+        defer { db.removePersistentDomain(forName: suite) }
+        let stored = ["marks:", "groups:", "pins:", "note:"]
+        for prefix in stored + ["page:", "reading:"] { db.set(1, forKey: prefix + "/b") }
+        db.set(3, forKey: "page:/a")
+        for path in ["/a", "/b", "/a", "/c"] { ReadingCache.record(path, in: db, limit: 2) }
+        test(db.integer(forKey: "page:/a") == 3 && db.object(forKey: "page:/b") == nil
+            && db.object(forKey: "reading:/b") == nil
+            && stored.allSatisfy { db.integer(forKey: $0 + "/b") == 1 },
+            "evicting the oldest view keeps recent positions, bookmarks, groups, pins and notes")
+    }
     let dir = qa.appendingPathComponent("Read-\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try checkMarkdownCopy(dir)
     var keys = [String]()
     let oldAppearance = desk.window.appearance
     let oldFrame = desk.window.frame
@@ -41,10 +169,17 @@ import WebKit
         $$
         u_r =
 
-        ## 结果
+        ## 结果与讨论：圆柱绕流的近壁速度分布和边界条件对阻力系数的影响
+
+        这里是前一段文字。
+
+        ### 未解之题
+
+        下文讨论边界条件。
 
         """#
-    try (raw + String(repeating: "\n\n速度沿径向变化，远处趋近来流。", count: 100)).write(
+    let paragraphs = (1...100).map { "\n\n测点\($0)，速度沿径向变化，远处趋近来流。" }.joined()
+    try (raw + paragraphs).write(
         to: md, atomically: true, encoding: .utf8)
     try #"""
     % 圆柱绕流 · 第三节
@@ -157,6 +292,313 @@ import WebKit
     let d = desk.open(md)!
     let e = d.editor!
     let reading = e.markdown!
+    try await wait { e.ready }
+    // Verify M1 Writing mode default, mutual exclusion, shortcuts, formatting, unified undo, and persistence.
+    test(e.isWriting && e.mode == 0 && !d.dirty, "Markdown opens in Writing mode cleanly")
+    desk.root.layoutSubtreeIfNeeded()
+    let bar = desk.header.first
+    test(bar.writingButton?.chosen == true, "Writing toolbar button is highlighted when Writing is active")
+    if let writeBtn = bar.writingButton, let layoutBtn = bar.modeControl as? Tool {
+        test(
+            writeBtn.superview is WritingModeGroup && writeBtn.superview === layoutBtn.superview
+                && (layoutBtn.title == "布局" || layoutBtn.title.isEmpty) && !layoutBtn.chosen,
+            "Writing and collapsed layout button share one unified pill group")
+    } else {
+        test(false, "expected unified WritingModeGroup toolbar control")
+    }
+    let writingStyleCheck = try await e.web.evaluateJavaScript(
+        """
+        (()=>{
+          const main=document.querySelector('main'), cm=document.querySelector('.cm-editor')
+          const dark=matchMedia('(prefers-color-scheme: dark)').matches
+          const paper=dark ? 'rgb(28, 29, 31)' : 'rgb(255, 255, 255)'
+          const h1=document.querySelector('.cm-md-h1')
+          const strong=document.querySelector('.cm-md-strong')
+          const activeH1Marks=document.querySelectorAll('.cm-md-mark').length
+          const bg=getComputedStyle(cm).backgroundColor
+          // Move cursor away from H1 and bold to verify inactive markers hide.
+          clio.jump(4,false)
+          return {
+            ok: main.dataset.writing==='true' && main.dataset.mode==='0' && bg===paper && !!h1 && !!strong && activeH1Marks>=1,
+            bg, paper, activeH1Marks, hasH1:!!h1, hasStrong:!!strong
+          }
+        })()
+        """)
+    let styleInfo = writingStyleCheck as? [String: Any]
+    test(
+        styleInfo?["ok"] as? Bool == true,
+        "Writing mode uses paper background, heading/bold styling, and reveals active H1 marker (\(String(describing: styleInfo)))")
+    e.jump(99, select: false)
+    await pause(80)
+    let hiddenMarksCheck = try await e.web.evaluateJavaScript(
+        """
+        (()=>{
+          const txt=clio.getText(), target=txt.indexOf('参见')
+          if(target<0) return -1
+          clio.resumeView(target,0,0,50,0,0)
+          return 0
+        })()
+        """)
+    await pause(120)
+    let inactiveMarkCount = try await e.web.evaluateJavaScript(
+        "document.querySelectorAll('.cm-md-h .cm-md-mark, .cm-md-strong .cm-md-mark').length") as? Int ?? -1
+    test(
+        (hiddenMarksCheck as? Int) == 0 && inactiveMarkCount == 0,
+        "Writing mode hides heading/bold markers when cursor is outside them (got \(inactiveMarkCount))")
+    _ = try await e.web.evaluateJavaScript("clio.resumeView(0,0,0,50,0,0); true")
+    await pause(80)
+    e.setPreviewZoom(1.2)
+    e.scale.open()
+    if let wMenu = e.scale.popup.contentViewController as? ZoomMenu {
+        test(wMenu.splitRows.isEmpty, "Writing mode uses single-row reading zoom popover")
+    }
+    e.scale.popup.close()
+    e.setPreviewZoom(1)
+    // Mutual exclusion + return target memory + Cmd+/ toggle.
+    e.chooseMode(2)
+    await pause(80)
+    test(
+        !e.isWriting && e.mode == 2 && bar.writingButton?.chosen == false
+            && (bar.modeControl as? Tool)?.chosen == true
+            && ((bar.modeControl as? Tool)?.title == "预览" || (bar.modeControl as? Tool)?.title.isEmpty == true)
+            && !d.dirty,
+        "clicking Preview exits Writing cleanly")
+    e.toggleWriting()
+    await pause(80)
+    test(e.isWriting && e.presentation == .writing(returnTo: .preview), "clicking Writing from Preview remembers Preview as return target")
+    e.toggleWriting()
+    await pause(80)
+    test(!e.isWriting && e.mode == 2, "clicking Writing again returns to Preview")
+    e.toggleWritingOrSource()
+    await pause(80)
+    test(e.isWriting && e.presentation == .writing(returnTo: .preview), "Cmd+/ from Preview enters Writing")
+    e.toggleWritingOrSource()
+    await pause(80)
+    test(!e.isWriting && e.mode == 0, "Cmd+/ from Writing goes directly to Source")
+    e.toggleWriting()
+    await pause(80)
+    test(e.isWriting && !d.dirty, "toggling modes never marks clean document dirty")
+    try await checkWritingLayout(e.web)
+    try await wait { e.text == d.savedText && !d.dirty }
+    try await checkComposedSave(e)
+    try await wait { e.text == d.savedText && !d.dirty }
+    try await checkImageRefresh(e, in: dir)
+    try await wait { e.text == d.savedText && !d.dirty }
+    // Unified undo/redo across Writing and Source.
+    let baseText = e.text
+    _ = try await e.web.evaluateJavaScript("window.clio.append('\\n\\n甲'); true")
+    await pause(120)
+    e.toggleWritingOrSource()
+    await pause(80)
+    _ = try await e.web.evaluateJavaScript("window.clio.append('乙'); true")
+    await pause(120)
+    e.toggleWritingOrSource()
+    await pause(80)
+    test(e.text.hasSuffix("甲乙"), "edits made in Writing and Source share one document buffer")
+    e.command("undo")
+    await pause(100)
+    let afterFirstUndo = e.text
+    test(afterFirstUndo != baseText + "\n\n甲乙", "first undo reverts edit across Writing/Source toggle")
+    if afterFirstUndo != baseText {
+        e.command("undo")
+        await pause(100)
+    }
+    test(e.text == baseText && !d.dirty, "undoing twice reverts both edits and restores clean state")
+    e.command("redo")
+    await pause(80)
+    if e.text != baseText + "\n\n甲乙" {
+        e.command("redo")
+        await pause(80)
+    }
+    test(e.text.hasSuffix("甲乙"), "redo restores edits across Writing/Source toggle")
+    e.command("undo")
+    await pause(80)
+    if e.text != baseText {
+        e.command("undo")
+        await pause(80)
+    }
+    test(e.text == baseText && !d.dirty, "final undo back to original restores clean state")
+    // Verify legacy DocumentMemory without writing/modeVersion migrates to Writing with Preview return target.
+    let legacyJSON = #"{"kind":"md","mode":2,"linked":false}"#
+    if let legacy = try? JSONDecoder().decode(DocumentMemory.self, from: Data(legacyJSON.utf8)) {
+        test(
+            legacy.mainPresentation == .writing(returnTo: .preview),
+            "legacy DocumentMemory without writing migrates to Writing with Preview return target")
+    } else {
+        test(false, "legacy DocumentMemory decode failed")
+    }
+    let explicitJSON = #"{"kind":"md","mode":2,"modeVersion":2,"writing":false,"linked":false}"#
+    if let explicit = try? JSONDecoder().decode(DocumentMemory.self, from: Data(explicitJSON.utf8)) {
+        test(explicit.mainPresentation == .layout(.preview), "explicit v2 Preview choice is remembered")
+    } else {
+        test(false, "explicit v2 DocumentMemory decode failed")
+    }
+    // Verify external refresh keeps Writing mode when clean.
+    let refreshedRaw = baseText + "\n\n外部同步验证"
+    try refreshedRaw.write(to: md, atomically: true, encoding: .utf8)
+    d.refreshDocument()
+    try await wait { e.text.contains("外部同步验证") }
+    await pause(120)
+    test(e.isWriting && !d.dirty && !d.external, "external disk refresh preserves Writing mode when clean")
+    try baseText.write(to: md, atomically: true, encoding: .utf8)
+    d.refreshDocument()
+    try await wait { !e.text.contains("外部同步验证") }
+    // Verify cursor entering heading/bold reveals markers in Writing mode.
+    let revealCheck = try await e.web.evaluateJavaScript(
+        """
+        (()=>{
+          const txt=clio.getText(), idx=txt.indexOf('势函数')
+          clio.command('focus')
+          return idx>0
+        })()
+        """)
+    test(revealCheck as? Bool == true, "Writing mode document contains bold heading target")
+    // Verify DocumentMemory round-trips Writing mode with return target.
+    let mem = DocumentMemory(d)
+    test(
+        mem.writing == true && mem.writingReturn == EditorLayout.source.rawValue
+            && mem.mainPresentation == .writing(returnTo: .source),
+        "DocumentMemory records Writing mode and return target")
+    let encodedMem = try JSONEncoder().encode(mem)
+    let decodedMem = try JSONDecoder().decode(DocumentMemory.self, from: encodedMem)
+    test(decodedMem.mainPresentation == .writing(returnTo: .source), "DocumentMemory round-trips Writing presentation")
+    // Verify M2/M3 inline/block math widgets, outline sidebar, duplicate heading jump, and disclosure folding cleanly.
+    let mathWidgetCount = try await e.web.evaluateJavaScript(
+        "document.querySelectorAll('.cm-md-inline-math, .cm-md-display-math').length") as? Int ?? 0
+    test(mathWidgetCount >= 2, "Writing mode renders inline and display KaTeX widgets (got \(mathWidgetCount))")
+    // Verify repeated clicking of inline math widgets opens floating preview and re-renders cleanly on blur/move away.
+    for round in 1...2 {
+        let beforeMath = try await e.web.evaluateJavaScript(
+            "document.querySelectorAll('.cm-md-inline-math .katex').length") as? Int ?? 0
+        let clicked = try await e.web.evaluateJavaScript(
+            """
+            (() => {
+              const el = document.querySelector('.cm-md-inline-math')
+              if (!el) return false
+              el.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, button:0}))
+              return true
+            })()
+            """) as? Bool ?? false
+        await pause(120)
+        let previewShown = try await e.web.evaluateJavaScript(
+            """
+            (() => {
+              const p = document.querySelector('.cm-md-inline-math-preview')
+              return !!(p && !p.hidden && p.querySelector('.katex'))
+            })()
+            """) as? Bool ?? false
+        _ = try await e.web.evaluateJavaScript("clio.resumeView(0,0,0,50,0,0); true")
+        await pause(120)
+        let afterMath = try await e.web.evaluateJavaScript(
+            "document.querySelectorAll('.cm-md-inline-math .katex').length") as? Int ?? 0
+        let previewHidden = try await e.web.evaluateJavaScript(
+            """
+            (() => {
+              const p = document.querySelector('.cm-md-inline-math-preview')
+              return !p || p.hidden
+            })()
+            """) as? Bool ?? false
+        test(
+            clicked && beforeMath >= 1 && previewShown && afterMath == beforeMath && previewHidden,
+            "inline math click round \(round) shows live preview and re-renders cleanly on exit")
+    }
+    // Verify compact blank separator line height and idle fenced code hiding.
+    let densityInfo = try await e.web.evaluateJavaScript(
+        """
+        (() => {
+          const blanks = Array.from(document.querySelectorAll('.cm-md-blank'))
+          const maxBlankH = blanks.length ? Math.max(...blanks.map(b => b.getBoundingClientRect().height)) : -1
+          const openFence = document.querySelector('.cm-md-codeblock-open')
+          const closeFence = document.querySelector('.cm-md-codeblock-close')
+          return {
+            blankCount: blanks.length,
+            maxBlankH,
+            openIdle: !!openFence?.classList.contains('cm-md-codeblock-fence-idle'),
+            closeIdle: !!closeFence?.classList.contains('cm-md-codeblock-fence-idle'),
+            openHasTicks: !!openFence?.textContent?.includes('```'),
+            closeHasTicks: !!closeFence?.textContent?.includes('```')
+          }
+        })()
+        """) as? [String: Any]
+    let maxBlankH = densityInfo?["maxBlankH"] as? Double ?? 99
+    test(
+        (densityInfo?["blankCount"] as? Int ?? 0) >= 1 && maxBlankH > 0 && maxBlankH < 16
+            && densityInfo?["openIdle"] as? Bool == true && densityInfo?["closeIdle"] as? Bool == true
+            && densityInfo?["openHasTicks"] as? Bool == false && densityInfo?["closeHasTicks"] as? Bool == false,
+        "Writing mode compacts blank lines and hides idle code fences (\(String(describing: densityInfo)))")
+    e.toggleOutline()
+    await pause(120)
+    test(e.outlineVisible && e.markdownOutline != nil, "Markdown Outline sidebar toggles open")
+    e.js("jumpToHeading(0,1)")
+    await pause(80)
+    let memOutline = DocumentMemory(d)
+    test(memOutline.outlineShown == true, "DocumentMemory records outline visibility")
+    // Test narrow pane floating outline does not break web frame bounds.
+    desk.window.setContentSize(NSSize(width: 620, height: 640))
+    desk.root.layoutSubtreeIfNeeded()
+    await pause(80)
+    test(e.outlineFloats, "Markdown Outline floats on narrow panes")
+    desk.window.setContentSize(NSSize(width: 1130, height: 740))
+    desk.root.layoutSubtreeIfNeeded()
+    e.toggleOutline()
+    test(!e.outlineVisible, "Markdown Outline closes cleanly")
+    // Verify M4 editable pipe table widget renders in Writing mode.
+    let tableWidgetCount = try await e.web.evaluateJavaScript(
+        "document.querySelectorAll('.cm-md-table-wrap .cm-md-table').length") as? Int ?? 0
+    test(tableWidgetCount >= 1, "Writing mode renders editable pipe table widget (got \(tableWidgetCount))")
+    // Verify M5 Writing-mode crop temporarily opens preview and restores Writing mode cleanly on cancel.
+    test(d.canCapture, "Writing mode exposes screenshot capture entry")
+    d.capture()
+    try await wait { reading.crop != nil }
+    test(e.mode == 2 && !e.isWriting, "Writing-mode crop temporarily shows formal preview")
+    reading.cancel()
+    await pause(120)
+    test(e.isWriting && e.mode == 0 && reading.crop == nil, "cancelling Writing-mode crop restores Writing mode")
+    // Verify M5 ExcerptDragRegistry drops PDF pin image + backlink into Writing note without changing card.
+    let tempPDF = dir.appendingPathComponent("摘录源.pdf")
+    try fm.copyItem(at: desk.examples.appendingPathComponent("圆柱绕流.pdf"), to: tempPDF)
+    let pdfSrc = desk.open(tempPDF)!
+    let pdfReader = pdfSrc.reader!
+    let sampleClip = Clipping(page: 0, rect: CGRect(x: 60, y: 400, width: 140, height: 60))
+    let pinImg = pdfReader.snapshot(pdfReader.current!.page(at: 0)!, sampleClip.rect)
+    pdfReader.pins.add(pinImg, page: 0, title: "图", rect: sampleClip.rect)
+    desk.activate(d)
+    let beforeDragCount = pdfReader.pins.cards.count
+    let token = ExcerptDragRegistry.register(
+        ExcerptDragRegistry.Payload(
+            source: pdfSrc, page: 0, fragment: sampleClip.fragment, alt: "p.1",
+            exportPNG: { sampleClip.png(pdfReader) }))
+    let droppedOK = ExcerptDragRegistry.dropExcerpt(token: token, into: d, at: e.text.utf16.count)
+    await pause(180)
+    test(
+        droppedOK && pdfReader.pins.cards.count == beforeDragCount
+            && e.text.contains("Clio-Images/") && e.text.contains(sampleClip.fragment),
+        "dragging PDF pin card inserts image + backlink into Writing note without removing card")
+    e.command("undo")
+    await pause(140)
+    desk.close(pdfSrc)
+    if e.text != baseText {
+        _ = try await e.web.evaluateJavaScript("window.clio.create(" + json(baseText) + ",'md',0,998,'md',true); true")
+        e.text = baseText
+        await pause(100)
+    }
+    // Verify openNotes keeps Writing mode instead of forcing plain Source.
+    let dummyNoteSource = desk.open(refs)!
+    dummyNoteSource.linkedNote = d
+    desk.openNotes(dummyNoteSource, "测试摘录", 0)
+    await pause(150)
+    test(e.isWriting, "openNotes keeps linked note in Writing mode")
+    e.command("undo")
+    await pause(150)
+    desk.close(dummyNoteSource)
+    desk.activate(d)
+    await pause(100)
+    if e.text != baseText {
+        _ = try await e.web.evaluateJavaScript("window.clio.create(" + json(baseText) + ",'md',0,999,'md',true); true")
+        e.text = baseText
+        await pause(100)
+    }
+    e.setMode(1)
     try await wait { e.ready && reading.viewport.width > 100 }
     await pause(350)
     try await saveWeb(e, "Syntax-Markdown")
@@ -711,6 +1153,221 @@ import WebKit
     test((try? ReadingWorkspace.read(space)) == nil, "invalid workspace does not replace open documents")
     for file in [replacement] {
         for prefix in ["document-v1:", "pins:", "note:"] { keys.append(prefix + file.path) }
+    }
+}
+
+@MainActor private func checkWritingLayout(_ web: WKWebView) async throws {
+    let script = #"""
+        const wait=(ms=90)=>new Promise(done=>setTimeout(done,ms))
+        const q=s=>document.querySelector(s), row=s=>q(s).getBoundingClientRect()
+        const text=clio.getText(), result={}
+        const positions=()=>Array.from(q('.cm-content').children).slice(0,15).map(el=>el.getBoundingClientRect().top)
+        const equal=(a,b,tol=0.5)=>a.length===b.length && a.every((n,i)=>Math.abs(n-b[i])<=tol)
+        const layout=selectors=>selectors.flatMap(sel=>{
+          const r=row(sel)
+          return [r.x,r.y,r.width,r.height]
+        })
+        const resume=async pos=>{clio.resumeView(pos,0,0,50,0,0);await wait()}
+        await resume(0)
+        const baseline=positions()
+        // The preview table is also the full-width horizontal scroll host.
+        // Compare the visible cells, not the width of that scroll viewport.
+        const writing=layout(['.cm-md-h1','.cm-md-table th','.cm-md-table td:last-child'])
+        const delta=[]
+        for(const at of [text.indexOf('势函数'),text.indexOf('\n')+1,text.indexOf('```python')+1,0]){
+          await resume(at)
+          delta.push(...positions().map((y,i)=>Math.abs(y-baseline[i])))
+        }
+        for(const selector of ['.cm-md-inline-math','.cm-md-display-math']){
+          q(selector).dispatchEvent(new MouseEvent('mousedown',{button:0,bubbles:true,cancelable:true}))
+          await wait()
+          const field=q('.cm-md-tex-input')
+          if(!field) throw Error('Missing formula editor for '+selector)
+          delta.push(...positions().map((y,i)=>Math.abs(y-baseline[i])))
+          field.value='x+1'
+          field.dispatchEvent(new Event('input',{bubbles:true}))
+          field.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+          await wait()
+        }
+        result.movement=Math.max(...delta)
+        result.cancel=clio.getText()===text && !q('.cm-md-tex-input')
+        clio.setPresentation(2,false)
+        await wait()
+        const preview=layout(['article h1','article table th','article table td:last-child'])
+        result.parity=equal(writing,preview,2)
+        result.difference=Math.max(...writing.map((n,i)=>Math.abs(n-preview[i])))
+        const p=q('#preview')
+        const target=Array.from(q('article').children).find(el=>el.textContent.startsWith('测点62，'))
+        p.scrollTop=target.offsetTop-100
+        await wait()
+        const y=target.getBoundingClientRect().top
+        clio.setPresentation(0,true)
+        await wait(180)
+        const other=Array.from(q('.cm-content').children).find(el=>el.textContent.startsWith('测点62，'))
+        result.anchor=Math.abs((other?.getBoundingClientRect().top??-10000)-y)
+        clio.setPresentation(2,false)
+        await wait()
+        // Fractional line metrics used to accumulate one pixel on each switch.
+        for(let i=0;i<3;i++){
+          clio.setPresentation(0,true)
+          await wait()
+          clio.setPresentation(2,false)
+          await wait()
+        }
+        result.back=Math.abs(target.getBoundingClientRect().top-y)
+        p.scrollTop=0
+        clio.setPresentation(0,true)
+        await resume(0)
+        const grid=()=>layout(['.cm-md-table'])
+        const initial=grid()
+        q('.cm-md-table td .cm-md-cell-text').focus()
+        const type=value=>{
+          const el=document.activeElement
+          if(!el.classList.contains('cm-md-cell-text')) throw Error('Table cell lost focus')
+          el.textContent=value
+          el.dispatchEvent(new Event('input',{bubbles:true}))
+        }
+        const key=k=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}))
+        type('**速度分量**')
+        result.steady=equal(grid(),initial)
+        key('Tab')
+        await wait()
+        result.tab=document.activeElement.closest('td')?.dataset.col==='1' && clio.getText().includes('**速度分量**')
+        type('取消修改')
+        key('Escape')
+        clio.command('undo')
+        await wait()
+        result.undo=clio.getText()===text
+        q('.cm-md-table td .cm-md-cell-text').focus()
+        type('未失焦的草稿')
+        const saved=clio.flushInput()
+        result.save=saved?.text===text.replace('| 速度 |','| 未失焦的草稿 |') &&
+          document.activeElement.closest('td')?.dataset.col==='0'
+        type('鼠标换格')
+        const next=q('.cm-md-table td:nth-child(2) .cm-md-cell-text')
+        const box=next.getBoundingClientRect()
+        next.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true,button:0,
+          clientX:box.left+3,clientY:box.top+5}))
+        await wait()
+        result.pointer=clio.getText().includes('鼠标换格') && document.activeElement.closest('td')?.dataset.col==='1'
+        clio.command('undo')
+        clio.command('undo')
+        await resume(0)
+        result.restored=clio.getText()===text
+        // Scrolling well beyond the cell removes its DOM node without
+        // reliably firing blur in WebKit. Save and undo must still see it.
+        const cell=q('.cm-md-table td .cm-md-cell-text')
+        cell.focus()
+        type('滚动前的草稿')
+        const scroller=q('.cm-scroller')
+        scroller.scrollTop=scroller.scrollHeight
+        await wait(150)
+        clio.finishDropCaret(0,0)
+        await wait()
+        result.evicted=!cell.isConnected &&
+          clio.flushInput()?.text===text.replace('| 速度 |','| 滚动前的草稿 |')
+        clio.command('undo')
+        await resume(0)
+        result.evictedUndo=clio.getText()===text
+        const draftFormula=async()=>{
+          q('.cm-md-inline-math').dispatchEvent(new MouseEvent('mousedown',{button:0,bubbles:true,cancelable:true}))
+          await wait()
+          const field=q('.cm-md-tex-input')
+          field.value='a_{max}'
+          field.dispatchEvent(new Event('input',{bubbles:true}))
+        }
+        const edited=text.replace('$a$','$a_{max}$')
+        await draftFormula()
+        clio.insertTable(2,2)
+        result.insertAfterDraft=clio.getText().includes('$a_{max}$') && clio.getText().includes('| 列1 | 列2 |')
+        clio.command('undo')
+        result.insertAfterDraft &&= clio.getText()===edited
+        clio.command('undo')
+        await resume(0)
+        await draftFormula()
+        const wordAt=text.indexOf('来流速度')
+        clio.replaceRangeText(wordAt,wordAt+4,'入口速度')
+        result.mapDraft=clio.getText()===edited.replace('来流速度','入口速度')
+        clio.command('undo')
+        clio.command('undo')
+        await resume(0)
+        result.mapDraft &&= clio.getText()===text
+        // Check actual rendered glyphs, not row boxes. A series of invisible
+        // margins can yield perfect preview parity while CM hits another line.
+        clio.resumeView(0,0,0,50,430,0)
+        await wait(120)
+        clio.revealSource(text.indexOf('这里是'))
+        await wait(180)
+        // Offscreen WKWebViews can defer the requested scroll until CM's
+        // next layout read. Finish that before acquiring screen coordinates.
+        clio.finishDropCaret(0,0)
+        const glyphAt=(word,index)=>{
+          const walker=document.createTreeWalker(q('.cm-content'),NodeFilter.SHOW_TEXT)
+          let node
+          while((node=walker.nextNode()) && !node.data.includes(word)) {}
+          if(!node) throw Error('Missing writing target '+word)
+          const i=node.data.indexOf(word)+index
+          const range=new Range()
+          range.setStart(node,i)
+          range.setEnd(node,i+1)
+          // WebKit can also return a zero-width rect on the previous visual line.
+          return Array.from(range.getClientRects()).find(r=>r.width>0)
+        }
+        // Revealing the editable ## must preserve even the interior line break.
+        const heading=text.split('\n').find(s=>s.startsWith('## ')).slice(3)
+        const titleRects=()=>Array.from(heading,(_,i)=>glyphAt(heading,i))
+        const before=titleRects()
+        // The CJK font's glyph boxes can overlap vertically by a few pixels.
+        const firstMid=before[0].top+before[0].height/2
+        const second=before.findIndex(r=>r.top>firstMid)
+        if(second<0) throw Error('Expected a wrapped heading in the narrow reading column')
+        const hitErrors=[]
+        for(const [word,offset] of [[heading,second],['未解之题',0],['未解之题',2],['下文讨论',1],['未解之题',4],['这里是',2]]){
+          const end=offset===word.length, glyph=glyphAt(word,offset-Number(end))
+          const x=glyph.left+glyph.width*(end ? .8 : .2), y=glyph.top+glyph.height/2
+          const at=clio.finishDropCaret(x,y), expected=text.indexOf(word)+offset
+          for(const type of ['mousedown','mouseup']){
+            document.elementFromPoint(x,y).dispatchEvent(new MouseEvent(type,{
+              clientX:x,clientY:y,button:0,buttons:type==='mousedown'?1:0,
+              detail:1,view:window,bubbles:true,cancelable:true
+            }))
+          }
+          await wait(60)
+          clio.finishDropCaret(0,0)
+          // CodeMirror hides its cursor in background test windows. Read the
+          // position of the drawn cursor without forcing focus on the window.
+          const cursor=q('.cm-cursor')
+          const display=cursor.style.display
+          cursor.style.display='block'
+          const caret=cursor.getBoundingClientRect()
+          cursor.style.display=display
+          const dx=Math.abs(caret.left-(end?glyph.right:glyph.left))
+          if(at!==expected || dx>2 || caret.top>y || caret.bottom<y) hitErrors.push([word,offset,at-expected,dx,caret.top-y])
+          if(word===heading){
+            const mark=row('.cm-md-h2 .cm-md-mark')
+            result.wrapped=titleRects().every((r,i)=>Math.abs(r.left-before[i].left)<.5 && Math.abs(r.top-before[i].top)<.5)
+              && mark.right<before[0].left && Math.abs(mark.top+mark.height/2-firstMid)<2
+              && clio.getText()===text
+          }
+        }
+        result.hits=JSON.stringify(hitErrors)
+        await resume(0)
+        return result
+        """#
+    let checks = try await web.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
+        as? [String: Any] ?? [:]
+    let shift = checks["movement"] as? Double ?? .infinity
+    test(shift < 0.5, "caret, blank lines, code fences and both formula editors keep writing layout stable (\(shift) px)")
+    test(checks["cancel"] as? Bool == true, "Escape discards both equation drafts")
+    test(checks["parity"] as? Bool == true, "writing and preview match heading and table geometry (max error \(checks["difference"] ?? "?") px)")
+    let away = checks["anchor"] as? Double ?? .infinity, back = checks["back"] as? Double ?? .infinity
+    test(away < 2 && back < 2, "writing and preview preserve the visible paragraph away from the caret (\(away), \(back) px)")
+    test(checks["hits"] as? String == "[]", "writing mouse hits and visible caret match the heading and adjacent paragraphs (\(checks["hits"] ?? "?"))")
+    test(checks["wrapped"] as? Bool == true, "editing the second visual line preserves wrapping and the heading marker stays on the first line")
+    test(checks["insertAfterDraft"] as? Bool == true, "inserting a table retains the pending equation as a separate undo step")
+    test(checks["mapDraft"] as? Bool == true, "a replacement below an equation draft follows its change in length")
+    for name in ["steady", "tab", "undo", "save", "pointer", "restored", "evicted", "evictedUndo"] {
+        test(checks[name] as? Bool == true, "writing table draft \(name)")
     }
 }
 

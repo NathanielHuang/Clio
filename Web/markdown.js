@@ -189,7 +189,7 @@ md.core.ruler.before('inline','reuse_inline',state=>{
   const {prior,references}=state.env
   if(!prior?.size) return
   for(const t of state.tokens) {
-    if(t.type!=='inline' || (references && t.content.includes('['))) continue
+    if(t.type!=='inline' || (references && t.content.includes('[')) || /^\[([ xX])\]\s/.test(t.content)) continue
     const html=prior.get(t.content)
     if(html!==undefined) {
       t.type='reused_inline'
@@ -197,6 +197,32 @@ md.core.ruler.before('inline','reuse_inline',state=>{
     }
   }
 })
+// Render GFM task list markers ([ ] / [x] / [X]) as disabled checkboxes in
+// preview and print while keeping raw HTML strictly disabled.
+md.core.ruler.after('inline','tasklist',state=>{
+  const tokens=state.tokens
+  for(let i=0;i<tokens.length-2;i++) {
+    if(tokens[i].type!=='list_item_open') continue
+    let p=i+1
+    if(tokens[p]?.type!=='paragraph_open') continue
+    const inline=tokens[p+1]
+    if(inline?.type!=='inline' || !inline.children?.length) continue
+    const first=inline.children[0]
+    if(first.type!=='text') continue
+    const match=/^\[([ xX])\]\s/.exec(first.content)
+    if(!match) continue
+    const checked=match[1].toLowerCase()==='x'
+    first.content=first.content.slice(match[0].length)
+    const box=new state.Token('task_box','input',0)
+    box.meta={checked}
+    inline.children.unshift(box)
+    tokens[i].attrJoin('class','task-item')
+    if(checked) tokens[i].attrJoin('class','task-done')
+  }
+})
+md.renderer.rules.task_box=(tokens,i)=>
+  '<input class="task-box" type="checkbox" disabled'+(tokens[i].meta.checked?' checked':'')+'>'
+
 md.renderer.rules.rendered_inline=(tokens,i)=>tokens[i].content
 md.core.ruler.push('sourcepos',state=>{
   const seen=new Map()
@@ -207,7 +233,7 @@ md.core.ruler.push('sourcepos',state=>{
     if(t.type==='details_close') depth--
     if(t.type==='inline' || t.type==='reused_inline') {
       const reused=t.type==='reused_inline'
-      if(reused || (next && budget>0 && !(references && t.content.includes('[')))) {
+      if(reused || (next && budget>0 && !(references && t.content.includes('[')) && !/^\[([ xX])\]\s/.test(t.content))) {
         const html=reused ? t.meta : md.renderer.renderInline(t.children,md.options,state.env)
         // Restore the block parser's inline boundary before rendering. This
         // keeps whitespace identical to a fresh parse, including tight lists.
@@ -231,6 +257,12 @@ md.core.ruler.push('sourcepos',state=>{
     }
   }
 })
+
+export function renderInlineMarkdown(text) {
+  // Reuse the preview rules for math, emphasis, links, escapes and code.
+  // markdown-it has raw HTML disabled and images restricted to local assets.
+  return md.renderInline(text)
+}
 
 // For the live DOM, compare offsets within each block. A line inserted at
 // the top should not reload every subsequent image and KaTeX subtree.

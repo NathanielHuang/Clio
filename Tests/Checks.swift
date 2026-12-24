@@ -41,6 +41,8 @@ func test(_ ok: Bool, _ name: String) {
     }
     if group == "scrolling" {
         desk.sample("md")
+        test(desk.active?.editor?.isWriting == true, "Markdown sample opens in Writing mode by default")
+        desk.active?.editor?.setMode(1)
         later(0.2) { waitForEditor(40) }
         return
     }
@@ -60,8 +62,7 @@ func test(_ ok: Bool, _ name: String) {
     }
     if group == "drops" || ProcessInfo.processInfo.environment["CLIO_DROP_CHECKS"] == "1" {
         later(0.3) {
-            checkFileDrops(desk, qa)
-            endChecks()
+            checkFileDrops(desk, qa) { endChecks() }
         }
         return
     }
@@ -70,6 +71,7 @@ func test(_ ok: Bool, _ name: String) {
         later(0.5) {
             guard let r = desk.active?.reader else { exit(6) }
             r.fit("reading")
+            if let doc = desk.active { checkStickyNote(doc, r) }
             r.go(1)
             r.toggleEditing()
             editGestureChecks(r, qa: qa)
@@ -95,12 +97,13 @@ func test(_ ok: Bool, _ name: String) {
                     trace("Failures: \(failures)")
                     exit(failures == 0 ? 0 : 8)
                 }
-                checkFileDrops(desk, qa)
-                checkFolders(desk, qa) {
-                    checkMemory(desk,qa) {
-                        checkRefresh(desk, qa) {
-                            desk.help()
-                            waitForGuide(40)
+                checkFileDrops(desk, qa) {
+                    checkFolders(desk, qa) {
+                        checkMemory(desk,qa) {
+                            checkRefresh(desk, qa) {
+                                desk.help()
+                                waitForGuide(40)
+                            }
                         }
                     }
                 }
@@ -125,6 +128,8 @@ func test(_ ok: Bool, _ name: String) {
                     }, "all three guide links lead to bundled samples")
             desk.close(doc)
             desk.sample("md")
+            test(desk.active?.editor?.isWriting == true, "Markdown sample opens in Writing mode by default")
+            desk.active?.editor?.setMode(1)
             waitForEditor(40)
         }
     }
@@ -494,6 +499,60 @@ func test(_ ok: Bool, _ name: String) {
     }
 
 }
+@MainActor private func checkStickyNote(_ doc: Document, _ r: Reader) {
+    guard let selection = r.current?.findString("圆柱", withOptions: []).first else {
+        return test(false, "note selection fixture")
+    }
+    let before = r.current
+    r.pdf.setCurrentSelection(selection, animate: false)
+    r.comment()
+    let addedNote = selection.pages.first?.annotations.last(where: {
+        ($0.type ?? "").replacingOccurrences(of: "/", with: "") == "Text"
+    })
+    test(addedNote is ClioNoteAnnotation && r.annotationPopover.isShown && r.current === before,
+        "sticky note uses minimal margin badge and opens popover without flash")
+    checkNoteRecovery(doc, r, addedNote)
+    r.annotationPopover.close()
+    r.undo()
+}
+
+@MainActor private func checkNoteRecovery(_ doc: Document, _ r: Reader, _ note: PDFAnnotation?) {
+    func field(_ v: NSView) -> NSTextView? {
+        if let text = v as? NSTextView { return text }
+        for child in v.subviews { if let found = field(child) { return found } }
+        return nil
+    }
+    guard let panel = r.annotationPopover.contentViewController, let input = field(panel.view),
+        let note, let page = note.page else { return test(false, "annotation recovery fixture") }
+    let original = input.string, history = r.history.count
+    input.string = "尚未确认的批注 🌙"
+    input.didChangeText()
+    doc.checkpoint()
+    Draft.queue.sync {}
+    do {
+        let draft = try PropertyListDecoder().decode(Draft.self, from: Data(contentsOf: doc.draftURL))
+        let recovered = try PDFDocument(data: draft.restoredContent())
+        let restored = recovered?.page(at: r.index(page))?.annotations.contains { $0.contents == input.string }
+        test(restored == true && (note.contents ?? "") == original && history == r.history.count && r.annotationPopover.isShown,
+            "an open annotation survives recovery without committing or modifying live history")
+        if let pending = draft.annotation, let copy = PDFDocument(data: draft.content),
+            let p = copy.page(at: pending.page) {
+            let neighbor = PDFAnnotation(bounds: pending.box.offsetBy(dx: -2, dy: 0), forType: .text, withProperties: nil)
+            p.addAnnotation(neighbor)
+            let result = try pending.restoring(in: copy.dataRepresentation() ?? Data())
+            let notes = PDFDocument(data: result)?.page(at: pending.page)?.annotations.filter { $0.type == "Text" }
+            test(notes?.filter { $0.contents == input.string }.count == 1
+                && notes?.contains(where: { abs($0.bounds.minX - neighbor.bounds.minX) < 0.1 && ($0.contents ?? "").isEmpty }) == true,
+                "annotation recovery does not overwrite an adjacent empty note")
+            p.addAnnotation(PDFAnnotation(bounds: pending.box, forType: .text, withProperties: nil))
+            test((try? pending.restoring(in: copy.dataRepresentation() ?? Data())) == nil,
+                "ambiguous coincident notes retain the draft instead of guessing a target")
+        }
+    } catch { test(false, "annotation recovery \(error)") }
+    input.string = original
+    input.didChangeText()
+}
+
 @MainActor func pdfChecks(_ d: Desk, _ qa: URL) {
     guard let doc = d.active, let r = doc.reader, let p = r.current?.page(at: 1) else { exit(6) }
     let base = r.bytes
@@ -626,20 +685,7 @@ func test(_ ok: Bool, _ name: String) {
         }
         try? r.bytes.write(to: qa.appendingPathComponent("Mark.pdf"))
         r.undo()
-        if let noteSel = r.current?.findString("圆柱", withOptions: []).first {
-            let docBeforeNote = r.current
-            r.pdf.setCurrentSelection(noteSel, animate: false)
-            r.comment()
-            let addedNote = noteSel.pages.first?.annotations.last(where: {
-                ($0.type ?? "").replacingOccurrences(of: "/", with: "") == "Text"
-            })
-            test(
-                addedNote is ClioNoteAnnotation && r.annotationPopover.isShown
-                    && r.current === docBeforeNote,
-                "sticky note uses minimal margin badge and opens popover without flash")
-            r.annotationPopover.close()
-            r.undo()
-        }
+        checkStickyNote(doc, r)
         r.toggleBookmark()
         let markedPage = r.number
         r.removeBookmark(at: markedPage)
@@ -734,7 +780,17 @@ func test(_ ok: Bool, _ name: String) {
     test(
         d.right !== existing && existing?.editor?.text == markdownBefore,
         "excerpt does not edit unrelated notes")
-    later(0.7) {
+    // This is a newly created WebContent process. Wait for its ready
+    // message instead of querying an unloaded article on a busy Mac.
+    func checkCitation(_ retries: Int) {
+        guard let noteEditor = d.right?.editor, noteEditor.ready else {
+            if retries > 0 { later(0.05) { checkCitation(retries - 1) } }
+            else {
+                test(false, "note editor ready for PDF back-link")
+                finishChecks(qa)
+            }
+            return
+        }
         trace(
             "Notes: \(d.left?.body.frame ?? .zero), \(d.right?.body.frame ?? .zero), actual split \(d.split.frame) note \(d.right?.editor?.text.suffix(30) ?? "")"
         )
@@ -752,12 +808,21 @@ func test(_ ok: Bool, _ name: String) {
         }
         let originalNote = d.right
         let beforeClick = d.tabs.count
-        d.right?.editor?.setMode(2)
+        noteEditor.setMode(2)
         r.go(0)
-        d.right?.editor?.web.evaluateJavaScript("document.querySelector('article a')?.href.includes('#page=2')")
-        { x, _ in test((x as? Bool) == true, "clickable citation") }
-        d.right?.editor?.web.evaluateJavaScript("document.querySelector('article a')?.click()")
-        later(0.35) {
+        noteEditor.web.evaluateJavaScript("""
+            (() => {
+              const a = document.querySelector('article a')
+              if (document.querySelector('main').dataset.mode !== '2' || !a?.href.includes('#page=2')) return false
+              a.click()
+              return true
+            })()
+            """) { value, error in
+            if let error { trace("Citation check failed \(error)") }
+            test(value as? Bool == true, "clickable citation")
+            later(0.35) { checkReturn() }
+        }
+        func checkReturn() {
             test(
                 d.left === doc && d.right === originalNote && d.active === doc && r.number == 1
                     && d.tabs.count == beforeClick,
@@ -784,6 +849,7 @@ func test(_ ok: Bool, _ name: String) {
             }
         }
     }
+    later(0.15) { checkCitation(80) }
 }
 
 func finishChecks(_ dir: URL) {

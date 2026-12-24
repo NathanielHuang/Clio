@@ -240,9 +240,9 @@ final class App: NSObject, NSApplicationDelegate {
             Choice("刷新文档", "r") { reading()?.refreshDocument() }.when {
                 reading()?.canRefresh == true
             })
-        file.addItem(Choice("保存", "s") { reading()?.save() }.when(canWrite))
+        file.addItem(Choice("保存", "s") { reading()?.saveInteractive() }.when(canWrite))
         file.addItem(
-            Choice("另存为…", "s", [.command, .shift]) { reading()?.save(as: true) }.when(canWrite))
+            Choice("另存为…", "s", [.command, .shift]) { reading()?.saveInteractive(as: true) }.when(canWrite))
         file.addItem(
             Choice("导出…", "e", [.command, .shift]) { current()?.exportPDF() }.when {
                 isPDF() || isTeX() || isMD()
@@ -303,7 +303,38 @@ final class App: NSObject, NSApplicationDelegate {
                     isMD() && reading()?.editor?.mode != 2
                 })
         }
+        for (title, command) in [("删除线", "strike"), ("行内代码", "inlineCode")] {
+            edit.addItem(
+                Choice(title) { reading()?.editor?.command(command) }.when {
+                    isMD() && reading()?.editor?.mode != 2
+                })
+        }
+        let insertSubmenu = NSMenu()
+        insertSubmenu.addItem(
+            Choice("表格…") { reading()?.editor?.showTableDialog() }.when {
+                isMD() && reading()?.editor?.mode != 2
+            })
+        insertSubmenu.addItem(
+            Choice("图片…") { if let d = reading() { MarkdownAssets.chooseAndInsertImages(into: d) } }.when {
+                isMD() && reading()?.editor?.mode != 2
+            })
+        for (title, cmd) in [
+            ("行内公式", "inlineMath"), ("独立公式", "displayMath"),
+            ("任务列表", "taskList"), ("代码块", "codeBlock"),
+        ] {
+            insertSubmenu.addItem(
+                Choice(title) { reading()?.editor?.command(cmd) }.when {
+                    isMD() && reading()?.editor?.mode != 2
+                })
+        }
+        let insertMenuItem = NSMenuItem(title: "插入", action: nil, keyEquivalent: "")
+        insertMenuItem.submenu = insertSubmenu
+        edit.addItem(insertMenuItem)
         let view = group("显示")
+        let writingItem = Choice("写作模式", "/") { reading()?.editor?.toggleWritingOrSource() }.when {
+            isMD() && WritingFeature.enabled
+        }
+        view.addItem(writingItem)
         let split = Choice("拆分文档", "\\") { current()?.toggleSplit() }.when(hasReading)
         view.addItem(split)
         view.addItem(
@@ -318,15 +349,20 @@ final class App: NSObject, NSApplicationDelegate {
             current()?.toggleFiles()
         }
         view.addItem(projectFiles)
+        view.addItem(
+            Choice("文档侧栏", "s", [.command, .option]) {
+                if let pdf = reading()?.visiblePDF, pdf.organizer == nil {
+                    pdf.toggleNavigator()
+                } else if reading()?.kind == "md" {
+                    reading()?.editor?.toggleOutline()
+                }
+            }.when { showsPDF() || isMD() })
         view.addItem(.separator())
         view.addItem(Choice("放大", "=") { current()?.zoom(1) }.when(hasReading))
         view.addItem(Choice("缩小", "-") { current()?.zoom(-1) }.when(hasReading))
         view.addItem(Choice("实际大小", "0") { current()?.zoom(0) }.when(hasReading))
         view.addItem(Choice("全屏", "f", [.control, .command]) { current()?.window.toggleFullScreen(nil) })
         let pdf = group("PDF")
-        pdf.addItem(
-            Choice("文档侧栏", "s", [.command, .option]) { reading()?.visiblePDF?.toggleNavigator() }.when(
-                showsPDF))
         pdf.addItem(
             Choice("缩略图", "l", [.command, .option]) { reading()?.visiblePDF?.toggleThumbs() }.when(
                 showsPDF))
@@ -422,6 +458,8 @@ final class App: NSObject, NSApplicationDelegate {
             projectFiles.isHidden = d?.folder == nil && kind != "tex"
             projectFiles.title = d?.folder == nil ? "项目文件" : (d?.folder?.shown == true ? "收起文件夹" : "展开文件夹")
             formats.forEach { $0.isHidden = kind != "md" }
+            writingItem.isHidden = kind != "md" || !WritingFeature.enabled
+            writingItem.state = (d?.readingDocument?.editor?.isWriting == true) ? .on : .off
         }
         NSApp.mainMenu = bar
     }

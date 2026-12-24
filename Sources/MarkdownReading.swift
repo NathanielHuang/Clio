@@ -11,6 +11,7 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
     var panels = [ClippingPanel]()
     var crop: MarkdownCrop?
     var viewport = CGRect.zero
+    var restorePresentationAfterCrop: EditorPresentation?
     var starting: UUID?
     var taking = false
     private var pictures = [UUID: Data]()
@@ -18,8 +19,9 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
     static var storage: URL { Draft.directory.folder.appendingPathComponent("Selections", isDirectory: true) }
     var previewFrame: CGRect {
         guard let e = editor else { return .zero }
+        let webRect = e.convert(e.web.bounds, from: e.web)
         return CGRect(
-            x: viewport.minX, y: e.bounds.height - viewport.maxY,
+            x: webRect.minX + viewport.minX, y: webRect.minY + webRect.height - viewport.maxY,
             width: viewport.width, height: viewport.height
         ).intersection(e.bounds)
     }
@@ -53,8 +55,10 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
         selectionBar.isHidden = true
         guard crop == nil, editor?.mode != 0, let region = Self.rect(info), let editor else { return }
         let area = previewFrame.insetBy(dx: 5, dy: 5)
+        let webRect = editor.convert(editor.web.bounds, from: editor.web)
         let box = CGRect(
-            x: region.minX, y: editor.bounds.height - region.maxY, width: region.width, height: region.height)
+            x: webRect.minX + region.minX, y: webRect.minY + webRect.height - region.maxY,
+            width: region.width, height: region.height)
         guard area.intersects(box), area.width >= 90, area.height >= 53 else { return }
         let w = selectionBar.arrange(allowed: true, canMark: false, width: area.width)
         let y = box.minY - 42 >= area.minY ? box.minY - 42 : min(area.maxY - 36, box.maxY + 6)
@@ -63,13 +67,23 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
         selectionBar.isHidden = false
     }
     func place() {
-        if editor?.mode == 0 || crop != nil { selectionBar.isHidden = true }
+        guard let editor else { return }
+        if editor.mode == 0 || crop != nil { selectionBar.isHidden = true }
+        if editor.isWriting && crop == nil {
+            let area = editor.convert(editor.web.bounds, from: editor.web)
+            guard !area.isEmpty else {
+                pins.isHidden = true
+                return
+            }
+            _ = pins.place(in: area, hidden: false)
+            return
+        }
         let rect = previewFrame
         guard !rect.isEmpty else {
             pins.isHidden = true
             return
         }
-        _ = pins.place(in: rect, hidden: editor?.mode == 0 || crop != nil)
+        _ = pins.place(in: rect, hidden: editor.mode == 0 || crop != nil)
     }
     func use(_ data: Data, line: Int, rect: CGRect, action: CropAction) {
         switch action {
@@ -109,6 +123,18 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
                 })
         }
         card.paper.menu = menu
+        card.paper.beginDragPayload = { [weak self, weak card] in
+            guard let self, let card, let id = card.imageID, let doc = self.document,
+                let data = self.pictures[id]
+            else { return nil }
+            let payload = ExcerptDragRegistry.Payload(
+                source: doc,
+                page: card.page,
+                fragment: "#L\(line)",
+                alt: "第\(line)行",
+                exportPNG: { data })
+            return (card.image, payload)
+        }
     }
     func popOut(_ card: PinCard) {
         guard let e = editor, let window = e.window, let id = card.imageID, let data = pictures[id] else {
@@ -202,6 +228,139 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
         menu.addItem(Choice("框选截图") { [weak self] in self?.toggleCrop() })
         menu.popUp(positioning: nil, at: CGPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), in: web)
     }
+    func writingContext(_ info: [String: Any]) {
+        guard let editor, let x = info["xAt"] as? CGFloat, let y = info["yAt"] as? CGFloat else { return }
+        let web = editor.web
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let hasSel = info["hasSelection"] as? Bool == true
+        let readable = info["readableSelection"] as? String ?? ""
+        let raw = info["rawSelection"] as? String ?? ""
+        let line = info["line"] as? Int ?? 1
+        let offset = info["offset"] as? Int ?? 0
+        if hasSel {
+            if !readable.isEmpty { menu.addItem(Choice("复制") { Self.copyText(readable) }) }
+            if !raw.isEmpty { menu.addItem(Choice("复制为 Markdown") { Self.copyText(raw) }) }
+            if let d = document, !readable.isEmpty {
+                menu.addItem(Choice("摘录到笔记") {
+                    guard d.file != nil || d.save() else { return }
+                    d.desk?.openNotes(d, readable, max(0, line - 1))
+                })
+            }
+            menu.addItem(.separator())
+        }
+        if info["inFormula"] as? Bool == true, let tex = info["formulaTex"] as? String, !tex.isEmpty {
+            menu.addItem(Choice("复制 LaTeX 源码") { Self.copyText(tex) })
+            menu.addItem(.separator())
+        }
+        let insertMenu = NSMenu()
+        insertMenu.addItem(Choice("表格…") { [weak editor] in editor?.showTableDialog() })
+        insertMenu.addItem(
+            Choice("图片…") { [weak self] in
+                if let d = self?.document { MarkdownAssets.chooseAndInsertImages(into: d) }
+            })
+        insertMenu.addItem(Choice("行内公式") { [weak editor] in editor?.command("inlineMath") })
+        insertMenu.addItem(Choice("独立公式") { [weak editor] in editor?.command("displayMath") })
+        insertMenu.addItem(Choice("链接…") { [weak editor] in editor?.command("insertLink") })
+        insertMenu.addItem(Choice("任务列表") { [weak editor] in editor?.command("taskList") })
+        insertMenu.addItem(Choice("代码块") { [weak editor] in editor?.command("codeBlock") })
+        let insertItem = NSMenuItem(title: "插入", action: nil, keyEquivalent: "")
+        insertItem.submenu = insertMenu
+        menu.addItem(insertItem)
+        menu.addItem(.separator())
+        menu.addItem(Choice("查看此处源码") { [weak editor] in editor?.revealSourceFromWriting(offset: offset) })
+        menu.popUp(positioning: nil, at: CGPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), in: web)
+    }
+    func writingTableContext(_ info: [String: Any]) {
+        guard let editor, let x = info["xAt"] as? CGFloat, let y = info["yAt"] as? CGFloat,
+            let tableFrom = info["tableFrom"] as? Int,
+            let rowIdx = info["rowIdx"] as? Int,
+            let colIdx = info["colIdx"] as? Int,
+            let rowCount = info["rowCount"] as? Int,
+            let colCount = info["colCount"] as? Int
+        else { return }
+        let rawTable = info["rawTable"] as? String ?? ""
+        let align = info["align"] as? String ?? "none"
+        let web = editor.web
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func act(_ title: String, _ action: String, _ arg: String? = nil, enabled: Bool = true) {
+            let argJS = arg.map { ",\(json($0))" } ?? ""
+            let item = Choice(title) { [weak editor] in
+                editor?.js("tableAction(\(tableFrom),\(json(action)),\(rowIdx),\(colIdx)\(argJS))")
+            }
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+        act("上方插入行", "insertRowAbove", enabled: rowIdx >= 0)
+        act("下方插入行", "insertRowBelow")
+        act("左侧插入列", "insertColLeft")
+        act("右侧插入列", "insertColRight")
+        menu.addItem(.separator())
+        if rowIdx >= 0 {
+            act("上移行", "moveRowUp", enabled: rowIdx > 0)
+            act("下移行", "moveRowDown", enabled: rowIdx < rowCount - 1)
+        }
+        act("左移列", "moveColLeft", enabled: colIdx > 0)
+        act("右移列", "moveColRight", enabled: colIdx < colCount - 1)
+        menu.addItem(.separator())
+        for (title, val) in [("左对齐", "left"), ("居中对齐", "center"), ("右对齐", "right")] {
+            let item = Choice(title) { [weak editor] in
+                editor?.js("tableAction(\(tableFrom),'align',\(rowIdx),\(colIdx),\(json(val)))")
+            }
+            item.state = align == val ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        if rowIdx >= 0 { act("删除当前行", "deleteRow") }
+        act(colCount <= 1 ? "删除整表" : "删除当前列", "deleteCol")
+        menu.addItem(.separator())
+        if !rawTable.isEmpty {
+            menu.addItem(Choice("复制表格源码") { Self.copyText(rawTable) })
+        }
+        act("查看表格源码", "raw")
+        menu.popUp(positioning: nil, at: CGPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), in: web)
+    }
+    func writingImageContext(_ info: [String: Any]) {
+        guard let editor, let x = info["xAt"] as? CGFloat,
+            let y = info["yAt"] as? CGFloat,
+            let from = info["from"] as? Int, let altFrom = info["altFrom"] as? Int,
+            let altTo = info["altTo"] as? Int
+        else { return }
+        let alt = info["alt"] as? String ?? ""
+        let rawSrc = info["rawSrc"] as? String ?? ""
+        let rawMd = info["rawMd"] as? String ?? ""
+        let web = editor.web
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(
+            Choice("修改替代文字…") { [weak editor] in
+                guard let value = ask("修改替代文字", alt, valid: { _ in true }), value != alt else { return }
+                editor?.replaceRangeText(from: altFrom, to: altTo, text: MarkdownAssets.escapeAlt(value))
+            })
+        menu.addItem(
+            Choice("替换图片…") { [weak self] in self?.writingImageRelocate(info) })
+        if let base = editor.file?.folder.normalized {
+            let decoded = rawSrc.removingPercentEncoding ?? rawSrc
+            let target = base.appendingPathComponent(decoded).normalized
+            if target.path.hasPrefix(base.path + "/"), fm.fileExists(atPath: target.path) {
+                menu.addItem(
+                    Choice("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([target])
+                    })
+            }
+        }
+        if !rawMd.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(Choice("复制 Markdown") { Self.copyText(rawMd) })
+        }
+        menu.addItem(Choice("查看此处源码") { [weak editor] in editor?.revealSourceFromWriting(offset: from) })
+        menu.popUp(positioning: nil, at: CGPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), in: web)
+    }
+    func writingImageRelocate(_ info: [String: Any]) {
+        guard let doc = document, let from = info["urlFrom"] as? Int, let to = info["urlTo"] as? Int else { return }
+        MarkdownAssets.relocateImage(in: doc, urlFrom: from, urlTo: to)
+    }
     static func copyText(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
@@ -261,7 +420,7 @@ final class MarkdownReading: NSObject, NSWindowDelegate {
 extension Document {
     func excerptImage(_ data: Data, page: Int, fragment: String) {
         guard let desk, file != nil || save(), let file else { return }
-        desk.openNotes(self, "", page, force: true)
+        desk.openNotes(self, "", page, force: true, inserting: true)
         guard let note = linkedNote, note !== self, let editor = note.editor,
             (note.file != nil && !note.sample) || note.save(), let url = note.file
         else { return }

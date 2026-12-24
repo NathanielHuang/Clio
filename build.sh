@@ -97,6 +97,7 @@ run_js_checks() {
   ensure_web_dependencies
   local pids=()
   node Tests/WritingMarkdown.mjs & pids+=($!)
+  node Tests/WritingMode.mjs & pids+=($!)
   node Tests/Syntax.mjs & pids+=($!)
   local status=0
   for pid in "${pids[@]}"; do
@@ -154,7 +155,11 @@ web_is_stale() {
   for file in node_modules/katex/dist/fonts/*.woff2; do
     [[ -s ".build/web/fonts/${file##*/}" ]] || return 0
   done
-  is_stale .build/web/editor.js Web/* Tools/bundle.mjs package.json package-lock.json
+  local web_file
+  while IFS= read -r web_file; do
+    [[ "$web_file" -nt .build/web/editor.js ]] && return 0
+  done < <(find Web -type f)
+  is_stale .build/web/editor.js Tools/bundle.mjs package.json package-lock.json
 }
 if [[ "$is_release" -eq 1 ]] || web_is_stale; then
   node Tools/bundle.mjs

@@ -232,6 +232,7 @@ class Tool: NSButton {
     }
     var usesCustomFont = false
     var sharesBaseline = false
+    var pillActive: Bool? = nil { didSet { style() } }
     // AppKit gives borderless buttons different alignment insets for each
     // SF Symbol. The editing strip already draws its own centered content.
     override var alignmentRectInsets: NSEdgeInsets {
@@ -303,6 +304,52 @@ class Tool: NSButton {
         style()
     }
     func style() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let pillActive {
+            let ink: NSColor =
+                isEnabled
+                ? (pillActive ? .labelColor : (over ? .labelColor : .secondaryLabelColor))
+                : .disabledControlTextColor
+            contentTintColor = ink
+            let fill: NSColor
+            if pillActive {
+                fill = adaptiveInk(0xffffff, 0x474a4d)
+            } else if isEnabled && isHighlighted {
+                fill = NSColor.labelColor.withAlphaComponent(0.10)
+            } else if over && isEnabled {
+                fill = NSColor.labelColor.withAlphaComponent(0.05)
+            } else {
+                fill = .clear
+            }
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                layer?.cornerRadius = 5.5
+                layer?.backgroundColor = fill.cgColor
+                layer?.borderWidth = pillActive ? 0.5 : 0
+                layer?.borderColor =
+                    pillActive
+                    ? (isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.08))
+                        .cgColor
+                    : nil
+                layer?.shadowColor = NSColor.black.cgColor
+                layer?.shadowOpacity = pillActive ? (isDark ? 0.25 : 0.08) : 0
+                layer?.shadowRadius = pillActive ? 1.5 : 0
+                layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+                layer?.masksToBounds = false
+            }
+            if !title.isEmpty {
+                let style = NSMutableParagraphStyle()
+                style.alignment = alignment
+                style.lineBreakMode = .byTruncatingTail
+                attributedTitle = NSAttributedString(
+                    string: title,
+                    attributes: [
+                        .foregroundColor: ink,
+                        .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
+                        .paragraphStyle: style,
+                    ])
+            }
+            return
+        }
         let ink: NSColor =
             isEnabled
             ? (strong ? NSColor.white : tint ?? (chosen ? teal : glyphTone)) : .disabledControlTextColor
@@ -310,7 +357,6 @@ class Tool: NSButton {
         let fill: NSColor
         let borderWidth: CGFloat
         let borderColor: CGColor?
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if strong && isEnabled {
             let base =
                 isDark
@@ -428,9 +474,13 @@ final class CloseButton: NSButton {
 }
 final class Segment: NSSegmentedControl {
     var actionBlock: ((Int) -> Void)?
-    convenience init(_ titles: [String], _ n: Int, action: @escaping (Int) -> Void) {
-        self.init(labels: titles, trackingMode: .selectOne, target: nil, action: nil)
-        selectedSegment = n
+    convenience init(_ titles: [String], _ n: Int?, action: @escaping (Int) -> Void) {
+        self.init(labels: titles, trackingMode: n == nil ? .selectAny : .selectOne, target: nil, action: nil)
+        if let n, titles.indices.contains(n) {
+            selectedSegment = n
+        } else {
+            for i in titles.indices { setSelected(false, forSegment: i) }
+        }
         target = self
         self.action = #selector(go)
         actionBlock = action
@@ -438,7 +488,76 @@ final class Segment: NSSegmentedControl {
         font = .systemFont(ofSize: 12, weight: .medium)
         for i in titles.indices { setWidth(46, forSegment: i) }
     }
-    @objc func go() { actionBlock?(selectedSegment) }
+    @objc func go() {
+        guard selectedSegment >= 0 else { return }
+        actionBlock?(selectedSegment)
+    }
+}
+final class WritingModeGroup: NSView {
+    let writeButton: Tool
+    let layoutButton: Tool
+    private let divider = NSView()
+    init(write: Tool, layout: Tool) {
+        self.writeButton = write
+        self.layoutButton = layout
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        divider.wantsLayer = true
+        write.font = .systemFont(ofSize: 12, weight: .medium)
+        layout.font = .systemFont(ofSize: 12, weight: .medium)
+        addSubview(write)
+        addSubview(divider)
+        addSubview(layout)
+        applyAppearance()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    private func applyAppearance() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = adaptiveInk(0xebebea, 0x303234).cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor =
+                (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.08))
+                .cgColor
+            divider.layer?.backgroundColor =
+                NSColor.labelColor.withAlphaComponent(isDark ? 0.16 : 0.12).cgColor
+        }
+        writeButton.style()
+        layoutButton.style()
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+    private func buttonWidth(_ b: Tool) -> CGFloat {
+        let titleW =
+            b.title.isEmpty
+            ? 0
+            : ceil(
+                (b.title as NSString).size(withAttributes: [
+                    .font: b.font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
+                ]).width)
+        let iconW = b.image.map { ceil($0.size.width) } ?? 0
+        if b.title.isEmpty { return max(24, iconW + 10) }
+        return max(44, titleW + iconW + (iconW > 0 ? 15 : 14))
+    }
+    override var intrinsicContentSize: NSSize {
+        let leftW = buttonWidth(writeButton)
+        let rightW = buttonWidth(layoutButton)
+        return NSSize(width: leftW + 1 + rightW + 4, height: 24)
+    }
+    override func layout() {
+        super.layout()
+        let leftW = buttonWidth(writeButton)
+        let rightW = max(24, bounds.width - leftW - 5)
+        let h = max(1, bounds.height - 4)
+        writeButton.frame = NSRect(x: 2, y: 2, width: leftW, height: h)
+        divider.frame = NSRect(x: 2 + leftW, y: max(2, floor((bounds.height - 12) / 2)), width: 1, height: 12)
+        layoutButton.frame = NSRect(x: 3 + leftW, y: 2, width: rightW, height: h)
+        divider.isHidden = writeButton.pillActive == true || layoutButton.pillActive == true
+    }
 }
 final class Choice: NSMenuItem, NSMenuItemValidation {
     var available: (() -> Bool)?

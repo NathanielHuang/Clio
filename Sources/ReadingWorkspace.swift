@@ -364,9 +364,11 @@ extension Desk {
                 saved.apply(doc, inGroup: next.leaves.count > 1)
             } else {
                 // Preserve the user's cursor, selection, IME and unsaved text in a reused tab.
-                doc.editor?.paneMode = saved.paneMode
-                if let e = doc.editor, e.modeBeforeComparison != nil, let paneMode = saved.paneMode {
-                    e.setMode(paneMode)
+                doc.editor?.panePresentation = saved.splitPresentation
+                if let e = doc.editor, e.presentationBeforeComparison != nil,
+                    let paneTarget = saved.splitPresentation
+                {
+                    e.transition(to: paneTarget)
                 }
                 if let note = saved.note { doc.savedNote = note }
             }

@@ -28,24 +28,41 @@ extension Reader {
         return engine
     }
     var revision: Revision { Revision(self) }
-    func boundUndo() {
-        func totalBytes() -> Int {
-            var seen = Set<UUID>()
-            var total = 0
-            for rev in history + future {
-                if seen.insert(rev.baseID).inserted { total += rev.size }
-                total += rev.marks.count * 256
-            }
-            return total
-        }
-        while history.count + future.count > 1
-            && (history.count + future.count > 40 || totalBytes() > 120_000_000)
-        {
+    func boundUndo(memoryLimit: Int = 120_000_000, diskLimit: Int = 640_000_000) {
+        func evict() {
             if history.count >= future.count {
                 history.removeFirst()
             } else {
                 future.removeFirst()
             }
+        }
+        while history.count + future.count > 40 { evict() }
+        while history.count + future.count > 0 {
+            var seen = Set<UUID>()
+            var memory = 0, disk = 0
+            var cold = [(UndoStorage,Int)]()
+            for rev in history + future {
+                memory += rev.marks.count * 256
+                guard seen.insert(rev.baseID).inserted else { continue }
+                let footprint = rev.storage.footprint
+                if footprint.onDisk { disk += footprint.size }
+                else if rev.baseID != drawing.baseID {
+                    memory += footprint.size
+                    cold.append((rev.storage,footprint.size))
+                }
+            }
+            if memory + disk <= memoryLimit + diskLimit {
+                for (store,size) in cold where memory > memoryLimit && disk + size <= diskLimit {
+                    if store.moveToDisk(onFailure: { [weak self] in
+                        self?.boundUndo(memoryLimit: memoryLimit, diskLimit: diskLimit)
+                    }) {
+                        memory -= size
+                        disk += size
+                    }
+                }
+            }
+            if (memory <= memoryLimit && disk <= diskLimit) || history.count + future.count == 1 { return }
+            evict()
         }
     }
     func undo(_ redo: Bool = false) {
@@ -172,6 +189,7 @@ extension Reader {
         if annotationPopover.isShown { annotationPopover.close() }
         editingAnnotation = mark
         let editorVC = AnnotationEditorPopover(mark)
+        editorVC.onDraft = { [weak self] in self?.changed?() }
         editorVC.onUpdate = { [weak self, weak mark, weak page] color, subtype, contents in
             guard let self, let target = self.editingAnnotation ?? mark, let page else { return }
             self.updateAnnotation(target, on: page, color: color, subtype: subtype, contents: contents)

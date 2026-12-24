@@ -24,7 +24,9 @@ struct ObjectStamp: Codable {
 extension Reader {
     func persistGroups() {
         guard !dirty, let d = owner, !d.sample, let url = d.file else { return }
-        UserDefaults.standard.set(try? JSONEncoder().encode(groups), forKey: "groups:" + url.path)
+        let key = "groups:" + url.path
+        if groups.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else if let data = try? JSONEncoder().encode(groups) { UserDefaults.standard.set(data, forKey: key) }
     }
 }
 

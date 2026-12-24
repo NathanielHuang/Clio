@@ -9,7 +9,13 @@
 </head>
 <body>
   <main data-mode="0">
-    <section id="editor" aria-label="源码"></section>
+    <section id="editor" aria-label="源码">
+      <div id="writingEdges">
+        <div id="writingHandle" role="separator" tabindex="0" aria-label="调整正文宽度" aria-orientation="vertical"
+             title="拖动调整正文宽度，双击恢复铺满"></div>
+      </div>
+      <div id="dropCaret" aria-hidden="true"></div>
+    </section>
     <div id="drag" role="separator" tabindex="0" aria-label="调整源码和预览宽度" aria-orientation="vertical" aria-valuenow="50"></div>
     <section id="previewDock" aria-label="Markdown预览">
       <div id="preview" tabindex="0">

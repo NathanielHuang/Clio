@@ -76,7 +76,9 @@ extension Reader {
     }
     func persistBookmarks() {
         guard !dirty, let d = owner, !d.sample, let path = d.file?.path else { return }
-        UserDefaults.standard.set(try? JSONEncoder().encode(bookmarks), forKey: "marks:" + path)
+        let key = "marks:" + path
+        if bookmarks.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else if let data = try? JSONEncoder().encode(bookmarks) { UserDefaults.standard.set(data, forKey: key) }
     }
     func restoreState(_ url: URL, skipReading: Bool = false) {
         let db = UserDefaults.standard

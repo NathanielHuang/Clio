@@ -427,6 +427,9 @@ final class TeXProcess {
         let inputs = try TeXInputs(
             source: source, root: root, compiler: compiler, changes: changes,
             staged: staged, out: out, started: started)
+        if let file = inputs.unsavedExternal(in: others) {
+            throw TeXFailure("请先保存工程外的“\(file.name)”，再重新编译。")
+        }
         let snapshot = try TeXSnapshot(
             data, from: out, name: root.stem, in: working, includeBibliography: inputs.usedBibliography)
         if !inputs.usedBibliography {
@@ -459,6 +462,16 @@ struct TeXInputs {
     }
     private let dependencies: [URL: Dependency]
     private let recordedInputs: Set<URL>
+    // Watch local inputs outside the submission tree without reading or
+    // archiving their contents. Keep the logical path so retargeted links expire.
+    private let external: [URL: FileVersion]
+    var externalInputs: [URL] { external.keys.sorted { $0.path < $1.path } }
+    private var changedExternal: URL? { external.first { FileVersion($0.key) != $0.value }?.key }
+    func unsavedExternal(in buffers: [URL: String]) -> URL? {
+        guard !external.isEmpty, !buffers.isEmpty else { return nil }
+        let pending = Set(buffers.keys.map(\.normalized))
+        return external.keys.first { pending.contains($0.normalized) }
+    }
     private let root: URL
     private let source: URL
     private let compiler: Compiler
@@ -479,6 +492,7 @@ struct TeXInputs {
         let projectPrefix = directory.path + "/"
         let bbl = outputPrefix + root.stem + ".bbl"
         var paths = Set([root])
+        var outside = [URL: FileVersion]()
         var readFromDisk = Set<URL>()
         var usedBBL = false
 
@@ -498,9 +512,21 @@ struct TeXInputs {
             } else {
                 url = input
             }
-            guard url.path.hasPrefix(projectPrefix) else { return }
             let resolved = url.normalized
-            guard resolved.path.hasPrefix(projectPrefix) else { return }
+            guard url.path.hasPrefix(projectPrefix), resolved.path.hasPrefix(projectPrefix) else {
+                guard !["/usr/", "/System/", "/Library/TeX/", "/opt/homebrew/Cellar/", "/opt/local/share/texmf"]
+                    .contains(where: { resolved.path.hasPrefix($0) }),
+                    !resolved.path.contains("/texmf-dist/"),
+                    !resolved.path.hasPrefix(staged.normalized.path + "/"),
+                    ["tex", "ltx", "latex", "sty", "cls", "bst", "bib", "bbx", "cbx", "bbl", "cfg", "def",
+                     "tikz", "pgf", "pdf", "png", "jpg", "jpeg", "eps", "svg", "csv", "dat", "txt", "tsv"]
+                        .contains(url.ext),
+                    (try? resolved.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                    let stamp = FileVersion(url)
+                else { return }
+                outside[url] = stamp
+                return
+            }
             paths.insert(url)
             if changes[resolved] != nil && !input.normalized.path.hasPrefix(staged.normalized.path + "/") {
                 readFromDisk.insert(url)
@@ -534,7 +560,8 @@ struct TeXInputs {
         }
         paths.insert(source)
         var dependencies = [URL: Dependency]()
-        var changed = false
+        external = outside
+        var changed = outside.values.contains { $0.modified > started && $0.modified <= Date() }
         for url in paths {
             let norm = url.normalized
             let stamp = FileVersion(url)
@@ -569,6 +596,7 @@ struct TeXInputs {
 
     func stageSubmission(at directory: URL) throws {
         guard !editedDuringRun else { throw TeXFailure("编译期间工程已更改，请重新编译。") }
+        if let file = changedExternal { throw TeXFailure("工程外的“\(file.name)”已更新，请重新编译。") }
         let files = submissionFiles
         guard files.contains(root) else { throw TeXFailure("主文件不在工程中。") }
         for url in files {
@@ -589,14 +617,18 @@ struct TeXInputs {
                 try content.write(to: target, options: .withoutOverwriting)
             }
         }
+        if changedExternal != nil { throw TeXFailure("打包期间工程外的文件发生变化。") }
     }
+
+    func matchesSource(_ text: String) -> Bool { SourceFile.same(dependencies[source]?.contents, text) }
 
     func matches(source: URL, text: String, compiler: Compiler, main: URL?, others: [URL: String]) -> Bool {
         // A keypress normally differs from the staged buffer. Reject it
         // before touching the filesystem or walking unordered dependencies.
-        guard !editedDuringRun, self.compiler == compiler, SourceFile.same(dependencies[self.source]?.contents, text),
+        guard !editedDuringRun, self.compiler == compiler, matchesSource(text),
             self.source == source.normalized,
-            root == (main ?? TeXProcess.root(source, text)).normalized
+            root == (main ?? TeXProcess.root(source, text)).normalized,
+            changedExternal == nil, unsavedExternal(in: others) == nil
         else { return false }
         var buffers = [URL: String]()
         for (url, body) in others { buffers[url.normalized] = body }

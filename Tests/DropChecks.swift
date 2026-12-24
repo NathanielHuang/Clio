@@ -42,7 +42,14 @@ final class FileDrag: NSObject, NSDraggingInfo {
     ) {}
 }
 
-@MainActor func checkFileDrops(_ desk: Desk, _ qa: URL) {
+@MainActor func checkFileDrops(_ desk: Desk, _ qa: URL, then done: @escaping () -> Void) {
+    Task { @MainActor in
+        await verifyFileDrops(desk, qa)
+        done()
+    }
+}
+
+@MainActor private func verifyFileDrops(_ desk: Desk, _ qa: URL) async {
     let defaults = UserDefaults.standard
     let keys = ["clioRecent", "clioRecentDates", "clioSeededExamples"]
     let previous = keys.map { defaults.object(forKey: $0) }
@@ -116,6 +123,47 @@ final class FileDrag: NSObject, NSDraggingInfo {
         drop([pdf], center(editor.web), overWeb: true) && desk.active === paper && desk.tabs.count == 2
             && !note.dirty,
         "WebKit forwards files and selects an existing tab without inserting paths")
+    // Verify dropping a local PNG directly onto Writing-mode body inserts Markdown image,
+    // while PDFs/mixed files still open as tabs.
+    let imgFolder = qa.appendingPathComponent("img-drop-" + UUID().uuidString, isDirectory: true)
+    try? fm.createDirectory(at: imgFolder, withIntermediateDirectories: true)
+    let dropNoteURL = imgFolder.appendingPathComponent("dropnote.md")
+    try? "# Note\n\n".write(to: dropNoteURL, atomically: true, encoding: .utf8)
+    let dropPNG = imgFolder.appendingPathComponent("sample.png")
+    if let bitmap = NSApp.applicationIconImage.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) }),
+        let bytes = bitmap.representation(using: .png, properties: [:])
+    {
+        try? bytes.write(to: dropPNG)
+        if let dropNote = desk.open(dropNoteURL), let dnEditor = dropNote.editor {
+            let readyDeadline = Date().addingTimeInterval(3)
+            while !dnEditor.ready && Date() < readyDeadline {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            dnEditor.transition(to: .writing(returnTo: .source))
+            desk.root.layoutSubtreeIfNeeded()
+            let webPt = center(dnEditor.web)
+            let imgDrag = FileDrag(desk, webPt, [dropPNG])
+            defer { imgDrag.draggingPasteboard.releaseGlobally() }
+            let webView = dnEditor.web
+            let op = webView.draggingEntered(imgDrag)
+            let performed = op == .copy && webView.performDragOperation(imgDrag)
+            webView.concludeDragOperation(imgDrag)
+            webView.draggingEnded(imgDrag)
+            let waitEnd = Date().addingTimeInterval(2)
+            while !dnEditor.text.contains("sample.png") && Date() < waitEnd {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            if !(performed && dnEditor.text.contains("![sample](sample.png)")) {
+                trace("DROP_DIAG ready=\(dnEditor.ready) isWriting=\(dnEditor.isWriting) op=\(op.rawValue) performed=\(performed) text=\(dnEditor.text)")
+            }
+            test(
+                performed && dnEditor.text.contains("![sample](sample.png)"),
+                "dropping image onto Writing body inserts relative image link")
+            dnEditor.text = dropNote.savedText
+            desk.close(dropNote)
+        }
+    }
+    try? fm.removeItem(at: imgFolder)
     desk.activate(paper)
     reader.toggleOrganizer()
     guard let overview = reader.organizer else {

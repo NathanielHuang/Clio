@@ -5,6 +5,7 @@ struct EditorPosition: Codable {
     var cursor = 0
     var source: CGFloat = 0
     var preview: CGFloat = 0
+    var writing: CGFloat?
     var split: CGFloat = 50
     var readingWidth: CGFloat?
     init() {}
@@ -16,6 +17,7 @@ struct EditorPosition: Codable {
         self.cursor = max(0, cursor)
         source = max(0, a)
         preview = max(0, b)
+        if let w = info["writing"] as? CGFloat, w.isFinite { writing = max(0, w) }
         split = min(95, max(5, p))
         if let width = info["readingWidth"] as? CGFloat, width.isFinite, width > 0 {
             readingWidth = width
@@ -52,9 +54,16 @@ struct DocumentMemory: Codable {
     var linked: Bool?
     var mode: Int?
     var paneMode: Int?
+    var modeVersion: Int?
+    var writing: Bool?
+    var writingReturn: Int?
+    var paneWriting: Bool?
+    var paneWritingReturn: Int?
     var previewFocused: Bool?
     var projectShown: Bool?
     var projectWidth: CGFloat?
+    var outlineShown: Bool?
+    var outlineWidth: CGFloat?
     var texSplit: CGFloat?
     var note: URL?
     var imageZoom: CGFloat?
@@ -85,9 +94,20 @@ struct DocumentMemory: Codable {
         sourceZoom = e.sourceZoom
         previewZoom = e.previewZoom
         linked = e.linked
-        mode = e.modeBeforeComparison ?? e.mode
-        paneMode = e.modeBeforeComparison == nil ? e.paneMode : e.mode
+        let single = e.presentationBeforeComparison ?? e.presentation
+        mode = single.layout.rawValue
+        modeVersion = e.kind == "md" ? 2 : nil
+        writing = e.kind == "md" ? single.isWriting : nil
+        writingReturn = (e.kind == "md" && single.isWriting) ? single.returnLayout.rawValue : nil
+        let splitState = e.presentationBeforeComparison == nil ? e.panePresentation : e.presentation
+        paneMode = splitState?.layout.rawValue
+        paneWriting = e.kind == "md" ? splitState?.isWriting : nil
+        paneWritingReturn = (e.kind == "md" && splitState?.isWriting == true) ? splitState?.returnLayout.rawValue : nil
         previewFocused = e.previewHasFocus
+        if e.kind == "md" {
+            outlineShown = e.outlineVisible
+            outlineWidth = e.preferredOutlineWidth
+        }
         if e.kind == "tex" {
             projectShown = e.projectTreeVisible
             projectWidth = e.preferredTreeWidth
@@ -96,6 +116,32 @@ struct DocumentMemory: Codable {
                 ? e.web.frame.width / max(1, e.split.bounds.width - e.split.dividerThickness) : e.splitFraction
             if let r = e.reader, r.current != nil { pdf = ReaderMemory(r) } else { pdf = e.pendingPDF }
         }
+    }
+    static func resolvedPresentation(
+        writing: Bool?, returnRaw: Int?, mode: Int?, modeVersion: Int? = nil, isMD: Bool
+    ) -> EditorPresentation? {
+        guard writing != nil || mode != nil else { return nil }
+        if isMD && WritingFeature.enabled {
+            if writing == true {
+                let back = returnRaw.flatMap(EditorLayout.init) ?? .source
+                return .writing(returnTo: back)
+            }
+            if writing == nil || (modeVersion ?? 0) < 2 {
+                let back = mode.flatMap(EditorLayout.init) ?? .source
+                return .writing(returnTo: back)
+            }
+        }
+        guard let layout = mode.flatMap(EditorLayout.init) else { return nil }
+        return .layout(layout)
+    }
+    var mainPresentation: EditorPresentation? {
+        Self.resolvedPresentation(
+            writing: writing, returnRaw: writingReturn, mode: mode, modeVersion: modeVersion, isMD: kind == "md")
+    }
+    var splitPresentation: EditorPresentation? {
+        Self.resolvedPresentation(
+            writing: paneWriting, returnRaw: paneWritingReturn, mode: paneMode, modeVersion: modeVersion,
+            isMD: kind == "md")
     }
     func apply(_ doc: Document, inGroup: Bool = false) {
         guard doc.kind == kind else { return }
@@ -123,12 +169,16 @@ struct DocumentMemory: Codable {
             }
         }
         guard let e = doc.editor else { return }
-        e.paneMode = paneMode
+        e.panePresentation = splitPresentation
         if let linked, e.linked != linked { e.toggleLink() }
         if let z = sourceZoom { e.setSourceZoom(z) }
         if let z = previewZoom { e.setPreviewZoom(z) }
-        if let mode { e.setMode(mode) }
+        if let target = mainPresentation { e.transition(to: target) }
         if let previewFocused { e.preferredPreview = previewFocused }
+        if e.kind == "md" {
+            e.preferredOutlineWidth = outlineWidth
+            if outlineShown == true { e.setOutline(true) }
+        }
         if e.kind == "tex" {
             e.preferredTreeWidth = projectWidth
             if projectShown == true && doc.desk?.folder == nil && !inGroup { e.setProjectTree(true) }
@@ -146,6 +196,30 @@ struct DocumentMemory: Codable {
     }
 }
 
+// Only bound disposable view preferences saved from this version onward.
+// Older entries have no reliable recency. Never expire user-created data.
+enum ReadingCache {
+    static func record(_ path: String, in defaults: UserDefaults = .standard, limit: Int = 512) {
+        let key = "recentViewPaths-v1"
+        var order = defaults.stringArray(forKey: key) ?? []
+        if order.last == path { return }
+        order.removeAll { $0 == path }
+        order.append(path)
+        while order.count > max(1, limit) {
+            let old = order.removeFirst()
+            let viewKey = "document-v1:" + old
+            if let data = defaults.data(forKey: viewKey) {
+                guard let memory = try? JSONDecoder().decode(DocumentMemory.self, from: data),
+                    memory.note == nil else { continue }
+            }
+            defaults.removeObject(forKey: viewKey)
+            defaults.removeObject(forKey: "page:" + old)
+            defaults.removeObject(forKey: "reading:" + old)
+        }
+        defaults.set(order, forKey: key)
+    }
+}
+
 extension Document {
     var memoryKey: String? {
         guard let file, !sample, !recovered else { return nil }
@@ -158,8 +232,9 @@ extension Document {
         state.apply(self)
     }
     func rememberReading() {
-        guard let key = memoryKey, let data = try? JSONEncoder().encode(DocumentMemory(self)) else { return }
+        guard let key = memoryKey, let file, let data = try? JSONEncoder().encode(DocumentMemory(self)) else { return }
         UserDefaults.standard.set(data, forKey: key)
+        ReadingCache.record(file.path)
     }
 }
 
@@ -168,7 +243,7 @@ extension Editor {
         guard ready, resumePosition else { return }
         resumePosition = false
         let p = position
-        js("resumeView(\(max(0,p.cursor)),\(p.source),\(p.preview),\(p.split),\(p.readingWidth ?? 0))")
+        js("resumeView(\(max(0,p.cursor)),\(p.source),\(p.preview),\(p.split),\(p.readingWidth ?? 0),\(p.writing ?? 0))")
     }
     func revealLine(_ line: Int) {
         guard ready else {
@@ -176,6 +251,10 @@ extension Editor {
             return
         }
         if kind == "md" {
+            if isWriting {
+                jump(line, select: false)
+                return
+            }
             if mode == 0 { chooseMode(1) }
             if mode == 1 { jump(line, select: false) }
             js("locateLine(\(line))")

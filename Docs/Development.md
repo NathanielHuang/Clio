@@ -28,9 +28,21 @@ CLIO_OPTIMIZED_CHECKS=1 ./build.sh --check performance,fullscreen
 
 首次构建根据`package-lock.json`安装依赖。预览版和测试版使用独立的应用标识，存放在`.build`中。日常测试、优化测试和发布版分别缓存Swift可执行文件。切换模式时按源码内容、文件列表、编译选项和工具链检查缓存。`Tests/Build.py`检查保留旧时间戳的源码替换。必要时用`CLIO_FORCE_REBUILD=1`强制重新编译Swift。
 
+GitHub Actions在推送和提交合并请求时运行`./build.sh --check js`，覆盖Markdown渲染、写作模式和语法高亮。WebKit交互、PDF编辑及TeX编译仍在本机验证。
+
 正式构建先验证签名，再整体替换项目根目录的Clio.app。若替换后签名检查失败，脚本会恢复旧版。
 
 Sources目录使用Swift、AppKit、PDFKit和PDFium。Web目录使用CodeMirror、markdown-it和KaTeX，构建后由WKWebView离线加载。第三方来源和许可见Vendor/PDFium及应用资源中的Web/LICENSES.txt。
+
+### Markdown写作
+
+写作和源码共用同一个CodeMirror文稿和撤销历史。`Web/editor.js`负责切换视图、保存草稿和定位可见段落。`Web/styles.css`共用正文栏宽、字号和段落间距，`Web/markdown.js`为预览、表格单元格和折叠标题提供相同的行内渲染规则。
+
+- `Web/writing.js`和`Web/writingRanges.js`处理可见范围内的格式、选择与输入法。`Web/writingFlow.js`按段落处理软换行和强制换行。
+- `Web/writingFold.js`、`Web/writingMath.js`和`Web/writingTable.js`提供会影响块高度的装饰。光标移动和滚动不重建整页公式或表格。`Web/writingTableCore.js`生成保留原文格式的单元格修改。
+- `Web/writingInspector.js`把公式和链接编辑面板放在文字排版区域外。草稿同步到原生文档的修改状态，完成时作为一次修改写入撤销历史。`Web/writingWidgets.js`负责正文内的对象。
+- `Sources/WritingMode.swift`管理视图状态，`Sources/MarkdownOutline.swift`和`Web/writingOutline.js`同步大纲。`Sources/MarkdownAssets.swift`与`Sources/ExcerptDrag.swift`处理图片和摘录。
+- `./build.sh --check js,memory,scrolling`覆盖语法、视图切换、真实WebKit块位置、表格保存和滚动。排查回归时可设环境变量`CLIO_DISABLE_WRITING=1`或偏好键`clioDisableWritingMode`临时关闭写作模式。
 
 ## 打包
 

@@ -1,6 +1,7 @@
 import {HighlightStyle,StreamLanguage,StringStream} from '@codemirror/language'
 import {Tag,tags as t,highlightTree} from '@lezer/highlight'
 import {commonmarkLanguage,markdown} from '@codemirror/lang-markdown'
+import {Table,Strikethrough,TaskList} from '@lezer/markdown'
 import {javascriptLanguage,typescriptLanguage} from '@codemirror/lang-javascript'
 import {python} from '@codemirror/legacy-modes/mode/python'
 import {c,cpp,java} from '@codemirror/legacy-modes/mode/clike'
@@ -264,7 +265,7 @@ export function codeColors(text,info,escape) {
   return output+escape(text.slice(pos))
 }
 export function sourceMarkdown() {
-  const support=markdown({base,extensions:[academic],
+  const support=markdown({base,extensions:[Table,Strikethrough,TaskList,academic],
     codeLanguages:info=>modes.get(info.split(/\s/)[0].toLowerCase())??null})
   const parser=support.language.parser
   // A newly typed closer can turn previously independent paragraphs into

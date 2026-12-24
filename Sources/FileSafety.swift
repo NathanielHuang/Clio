@@ -137,6 +137,49 @@ enum FileSafety {
     }
 }
 
+// Save the uncommitted text separately. Only the recovery copy is rewritten,
+// never the live PDF or its undo stack while the user is typing.
+struct AnnotationRecovery: Codable {
+    let page: Int, box: CGRect, type: String, text: String, original: String
+
+    init?(_ reader: Reader) {
+        guard reader.annotationPopover.isShown,
+            let editor = reader.annotationPopover.contentViewController as? AnnotationEditorPopover,
+            let contents = editor.pendingText, let mark = reader.editingAnnotation,
+            let owner = mark.page, owner.document === reader.current
+        else { return nil }
+        page = reader.index(owner)
+        original = mark.contents ?? ""
+        box = mark.bounds
+        type = (mark.type ?? "").replacingOccurrences(of: "/", with: "")
+        text = contents
+    }
+
+    private func locate(in pdf: PDFDocument, contents: String) -> PDFAnnotation? {
+        guard (0..<pdf.pageCount).contains(page), let p = pdf.page(at: page) else { return nil }
+        let matches = p.annotations.filter { mark in
+            guard mark.type?.replacingOccurrences(of: "/", with: "") == type,
+                SourceFile.same(mark.contents ?? "", contents) else { return false }
+            let rect = mark.bounds
+            // PDFKit reopens a 14pt sticky note as 24pt, preserving its top-left
+            // anchor. Popups may also change the annotation array order.
+            guard abs(rect.minX - box.minX) < 0.1, abs(rect.maxY - box.maxY) < 0.1 else { return false }
+            return type == "Text" || (abs(rect.maxX - box.maxX) < 0.1 && abs(rect.minY - box.minY) < 0.1)
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    func restoring(in data: Data) throws -> Data {
+        let failure = TeXFailure("无法唯一定位待恢复的批注，已保留恢复草稿。")
+        guard let pdf = PDFDocument(data: data), let mark = locate(in: pdf, contents: original)
+        else { throw failure }
+        mark.contents = text
+        guard let updated = pdf.dataRepresentation(), let check = PDFDocument(data: updated),
+            locate(in: check, contents: text) != nil else { throw failure }
+        return updated
+    }
+}
+
 // Recovery packages are local drafts. A recovered document has no write-through
 // URL, so a changed original always survives recovery.
 struct Draft: Codable {
@@ -146,6 +189,10 @@ struct Draft: Codable {
     let bom: Bool
     let newline: String
     var inline: InlineRecovery? = nil
+    var annotation: AnnotationRecovery? = nil
+    func restoredContent() throws -> Data {
+        try annotation?.restoring(in: content) ?? content
+    }
     static let queue = DispatchQueue(label: "clio.recovery", qos: .utility)
     static var directory: URL {
         fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -214,6 +261,7 @@ extension Document {
         let type = kind
         let original = file?.path
         let inline = reader.flatMap(InlineRecovery.init)
+        let annotation = reader.flatMap(AnnotationRecovery.init)
         let text = editor?.text
         let pdf = reader?.drawing
         let marker = bom
@@ -226,7 +274,7 @@ extension Document {
                 try Draft(
                     title: name, kind: type, path: original,
                     content: try pdf?.encoded() ?? Data((text ?? "").utf8), bom: marker, newline: ending,
-                    inline: inline
+                    inline: inline, annotation: annotation
                 ).write(url)
             } catch {
                 DispatchQueue.main.async {

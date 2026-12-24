@@ -544,6 +544,18 @@ final class PinBoard: NSView {
             }
         }
         card.paper.menu = menu
+        card.paper.beginDragPayload = { [weak self, weak card] in
+            guard let self, let card, let r = self.reader, r.current?.allowsCopying == true,
+                let source = r.owner ?? r.previewOwner
+            else { return nil }
+            let payload = ExcerptDragRegistry.Payload(
+                source: source,
+                page: page,
+                fragment: clip.fragment,
+                alt: "p.\(page + 1)",
+                exportPNG: { [weak r] in r.flatMap { clip.png($0) } })
+            return (card.image, payload)
+        }
         card.jump.handler = { [weak self] in
             guard let r = self?.reader, let p = r.current?.page(at: page) else { return }
             r.show(p, rect)

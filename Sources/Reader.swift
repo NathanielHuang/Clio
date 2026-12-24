@@ -343,11 +343,8 @@ struct ObjectSelection {
 }
 // A cold revision can be compressed without blocking scrolling or the next gesture.
 final class Revision {
-    private static let queue = DispatchQueue(label: "clio.undo", qos: .utility)
-    private let lock = NSLock()
-    private var storage: Data
+    let storage: UndoStorage
     let baseID: UUID
-    private var compressed = false
     let marks: [PDFDrawing]
     let page: Int
     let identity: UUID
@@ -359,8 +356,11 @@ final class Revision {
     let pageOrder: UUID
     let pageKeys: [UUID]
     init(_ reader: Reader) {
-        storage = reader.drawing.base
-        baseID = reader.drawing.baseID
+        let base = reader.drawing.baseID
+        baseID = base
+        storage = reader.history.last(where: { $0.baseID == base })?.storage
+            ?? reader.future.last(where: { $0.baseID == base })?.storage
+            ?? UndoStorage(reader.drawing.base)
         marks = reader.drawing.marks
         clips = Dictionary(uniqueKeysWithValues: reader.panels.map { ($0.panelID, $0.clip.rect) })
         page = reader.organizer?.selected.first ?? reader.number
@@ -373,24 +373,9 @@ final class Revision {
         pageKeys = reader.pageKeys
     }
     func compress() {
-        guard marks.isEmpty, size > 400_000 else { return }
-        Self.queue.async { [weak self] in
-            guard let self else { return }
-            let data = self.lock.withLock { self.storage }
-            guard let result = try? (data as NSData).compressed(using: .lz4) as Data, result.count < data.count
-            else { return }
-            self.lock.withLock {
-                self.storage = result
-                self.compressed = true
-            }
-        }
+        if marks.isEmpty { storage.compress() }
     }
-    var size: Int { lock.withLock { storage.count } }
-    var data: Data? {
-        let (bytes, packed) = lock.withLock { (storage, compressed) }
-        if packed { return try? (bytes as NSData).decompressed(using: .lz4) as Data }
-        return bytes
-    }
+    var data: Data? { storage.data }
 }
 final class EditColorWell: NSColorWell {
     // Document inks stay identical across appearances, including when written to PDF.
@@ -543,7 +528,12 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     // background exports hold immutable drawing descriptions instead.
     var liveMarks = [PDFAnnotation]()
     var drawing = DrawingSnapshot(base: Data()) {
-        didSet { if oldValue.baseID != drawing.baseID { liveMarks.removeAll() } }
+        didSet {
+            if oldValue.baseID != drawing.baseID {
+                liveMarks.removeAll()
+                hoverLinks = HoverLinks()
+            }
+        }
     }
     // All destructive content mutations pass through canChange first.
     var bytes: Data { drawing.base }
@@ -560,6 +550,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     var tool = "select", marquee = false
     var ghost: NSImage?
     var references = LocalReferences(), hoverID = 0
+    var hoverLinks = HoverLinks()
     var peek = NSPopover(), peekTask: DispatchWorkItem?, peekLink: PDFAnnotation?
     var lastSelectionPages = [PDFPage]()
     let annotationPopover = NSPopover()
@@ -899,7 +890,14 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         frame.masksToBounds = true
         let scope = pdf.visibleRect.intersection(pdf.bounds)
         let scale = window.backingScaleFactor * pdf.scaleFactor
-        for old in pdf.visiblePages {
+        var pages = pdf.visiblePages
+        if pages.isEmpty, let doc = current, doc.pageCount > 0 {
+            let center = max(0, min(number, doc.pageCount - 1))
+            let low = max(0, center - 2)
+            let high = min(doc.pageCount - 1, center + 2)
+            pages = (low...high).compactMap { doc.page(at: $0) }
+        }
+        for old in pages {
             guard let page = next.page(at: index(old)), page.rotation == old.rotation,
                 page.bounds(for: .cropBox) == old.bounds(for: .cropBox) else { return nil }
             let rect = pdf.convert(old.bounds(for: .cropBox), from: old).intersection(scope)

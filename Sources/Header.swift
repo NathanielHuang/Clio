@@ -401,6 +401,7 @@ final class PaneBar: NSView {
     weak var doc: Document?
     weak var cropButton: Tool?
     private(set) var navigatorButton: Tool?
+    weak var writingButton: Tool?
     weak var modeControl: NSControl?
     weak var compareButton: NSView?
     weak var swapButton: Tool?
@@ -482,6 +483,7 @@ final class PaneBar: NSView {
         allFiles = nil
         cropButton = nil
         navigatorButton = nil
+        writingButton = nil
         modeControl = nil
         compareButton = nil
         swapButton = nil
@@ -495,10 +497,10 @@ final class PaneBar: NSView {
             let item = Choice(title) { [weak editor] in editor?.chooseMode(id) }
             item.image = systemIcon(
                 ["chevron.left.forwardslash.chevron.right", "rectangle.split.2x1", "eye"][id], 13)
-            item.state = id == editor.mode ? .on : .off
+            item.state = (!editor.isWriting && id == editor.mode) ? .on : .off
             m.addItem(item)
         }
-        if editor.mode == 1 {
+        if !editor.isWriting && editor.mode == 1 {
             m.addItem(.separator())
             let sync = Choice("同步滚动") { [weak editor] in editor?.toggleLink() }
             sync.state = editor.linked ? .on : .off
@@ -532,6 +534,15 @@ final class PaneBar: NSView {
                 }
                 navigatorButton = toggle
                 if !r.preview || doc.editor?.mode == 2 { pins.append(toggle) }
+            } else if let e = doc.editor, doc.kind == "md", !slim {
+                let toggle = action(
+                    "sidebar.left", (e.outlineVisible ? "收起" : "展开") + "文档大纲  ⌥⌘S",
+                    selected: e.outlineVisible
+                ) { [weak e] in
+                    e?.toggleOutline()
+                }
+                navigatorButton = toggle
+                pins.append(toggle)
             }
             if let r = doc.reader {
                 if !compact && r.canGoBack {
@@ -557,14 +568,63 @@ final class PaneBar: NSView {
                     compile.isEnabled = !e.busy
                     pages.append(compile)
                 }
+                let useWriting = doc.kind == "md" && WritingFeature.enabled
                 let collapsed = (isPane || d.folder != nil) && room < 680
-                if collapsed {
+                if useWriting {
+                    let writingCompact = (isPane && room < 460) || (!isPane && room < 500)
+                    let symbol = systemIcon("pencil.line", 13) != nil ? "pencil.line" : "square.and.pencil"
+                    let help =
+                        e.isWriting
+                        ? "退出写作，返回\(e.presentation.returnLayout.title)  ⌘/"
+                        : "进入写作  ⌘/"
+                    let write = action(
+                        symbol, writingCompact ? "" : "写作", help, selected: e.isWriting
+                    ) { [weak e] in e?.toggleWriting() }
+                    write.image = systemIcon(symbol, 12.5)
+                    write.setAccessibilityLabel(e.isWriting ? "写作（已开启）" : "写作")
+                    write.setAccessibilityValue(e.isWriting ? 1 : 0)
+                    write.pillActive = e.isWriting
+
+                    let caption = e.isWriting ? "布局" : Self.modes[e.mode]
+                    let writingSymbol =
+                        systemIcon("rectangle.3.group", 12.5) != nil
+                        ? "rectangle.3.group" : "rectangle.split.2x1"
+                    let layoutIcon =
+                        e.isWriting
+                        ? writingSymbol
+                        : [
+                            "chevron.left.forwardslash.chevron.right", "rectangle.lefthalf.filled", "eye",
+                        ][e.mode]
+                    let tip = e.isWriting ? "显示布局" : "显示模式 · " + caption
+                    let layoutBtn = Tool(
+                        mini ? layoutIcon : "chevron.down", mini ? "" : caption, tip, selected: !e.isWriting
+                    ) {}
+                    if !mini {
+                        layoutBtn.image = systemIcon("chevron.down", 9.5)
+                        layoutBtn.imagePosition = .imageTrailing
+                    } else {
+                        layoutBtn.image = systemIcon(layoutIcon, 12.5)
+                    }
+                    layoutBtn.pillActive = !e.isWriting
+                    layoutBtn.setAccessibilityLabel("显示布局")
+                    layoutBtn.handler = { [weak self, weak e, weak layoutBtn] in
+                        guard let self, let e, let layoutBtn else { return }
+                        self.modeMenu(e).presentBelow(layoutBtn)
+                    }
+                    writingButton = write
+                    modeControl = layoutBtn
+                    let group = WritingModeGroup(write: write, layout: layoutBtn)
+                    pages.append(group)
+                    if !e.isWriting && e.mode == 1 && !mini && room >= 560 {
+                        pages.append(action("link", "同步滚动", selected: e.linked) { [weak e] in e?.toggleLink() })
+                    }
+                } else if collapsed {
                     let caption = Self.modes[e.mode]
                     let symbol = [
                         "chevron.left.forwardslash.chevron.right", "rectangle.lefthalf.filled", "eye",
                     ][e.mode]
-                    let button = Tool(mini ? symbol : "chevron.down", mini ? "" : caption, "显示模式 · " + caption)
-                    {}
+                    let tip = "显示模式 · " + caption
+                    let button = Tool(mini ? symbol : "chevron.down", mini ? "" : caption, tip) {}
                     if !mini {
                         button.image = systemIcon("chevron.down", 10)
                         button.imagePosition = .imageTrailing
@@ -583,7 +643,7 @@ final class PaneBar: NSView {
                     modeControl = segment
                     pages.append(segment)
                 }
-                if !collapsed && e.mode == 1 {
+                if !useWriting && !collapsed && e.mode == 1 {
                     pages.append(action("link", "同步滚动", selected: e.linked) { [weak e] in e?.toggleLink() })
                 }
                 if !isPane { pages.append(separator(true)) }
@@ -679,6 +739,7 @@ final class PaneBar: NSView {
                 w += 4
                 h = max(24, h)
             }
+            if v is WritingModeGroup { h = 24 }
             if v is NSTextField { w = min(100, w) }
             if v === doc.visiblePDF?.pageButton { w = max(w, 64) }
             if v is ZoomButton { w = max(mini ? 50 : 62, w) }
@@ -863,8 +924,10 @@ final class PaneBar: NSView {
                 add("刷新文档", "arrow.clockwise") { d.refreshDocument() }
             }
             if d.kind != "image" {
-                add("保存", "square.and.arrow.down", d.dirty || d.file == nil || d.sample) { d.save() }
-                add("另存为…", "doc.on.doc") { d.save(as: true) }
+                add("保存", "square.and.arrow.down", d.dirty || d.file == nil || d.sample) {
+                    d.saveInteractive()
+                }
+                add("另存为…", "doc.on.doc") { d.saveInteractive(as: true) }
             }
             if d.kind == "pdf" { add("导出…", "square.and.arrow.up") { d.exportCopy() } }
             if d.kind == "md" || d.kind == "tex" {
@@ -922,6 +985,9 @@ final class PaneBar: NSView {
                 add("打开笔记", "note.text") { r.excerpt?("", r.number) }
             } else if d.kind == "md" || d.kind == "tex" {
                 m.addItem(.separator())
+                if d.kind == "md", self.navigatorButton == nil, let e = d.editor {
+                    add(e.outlineVisible ? "收起文档大纲" : "文档大纲", "sidebar.left") { e.toggleOutline() }
+                }
                 add("打开笔记", "note.text") { desk.openNotes(d, "", d.visiblePDF?.number ?? 0) }
             }
             if self.isPane && self.compareButton == nil {

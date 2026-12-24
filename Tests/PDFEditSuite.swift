@@ -267,6 +267,8 @@ private func makeLargeMultiPagePDF(pageCount: Int) -> Data {
         return
     }
     let pr = Reader()
+    pr.frame = CGRect(x: 0, y: 0, width: 900, height: 650)
+    pr.layoutSubtreeIfNeeded()
     guard pr.load(paperBytes), let page = pr.current?.page(at: 0), let eng = pr.pageEngine(0) else {
         test(false, "load dense academic paper fixture")
         return
@@ -581,7 +583,9 @@ private func makeLargeMultiPagePDF(pageCount: Int) -> Data {
             d.view.setSelectedRange(NSRange(location: 0, length: 3))
             pr.editSession.textViewDidChangeSelection(
                 Notification(name: NSTextView.didChangeSelectionNotification, object: d.view))
-            let barVisible = pr.editSession.localFormatBar?.isHidden == false
+            let barVisible = pr.editSession.localFormatBar.map {
+                !$0.isHidden && !$0.frame.isEmpty && pr.scrollHost.bounds.contains($0.frame)
+            } ?? false
             pr.editSession.applyLocalColor(.systemRed)
             let committed = pr.commitInlineIfNeeded()
             if !committed { pr.editSession.stopTyping() }

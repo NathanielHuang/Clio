@@ -164,13 +164,13 @@ extension Document {
 
     /// Stage the bytes in the same directory, then recheck the version the user
     /// actually saw, including changes made while a confirmation was open.
-    func publishCurrent(to url: URL, expected: FileVersion?) throws {
+    func publishCurrent(to url: URL, expected: FileVersion?, textOverride: String? = nil) throws {
         try FileSafety.check(url, opened: desk?.allTabs?() ?? desk?.tabs ?? [], owner: self)
         let data: Data
         if let reader {
             data = try reader.completePDF()
         } else if let editor {
-            let value = (bom ? "\u{feff}" : "") + editor.text.replacingOccurrences(of: "\n", with: newline)
+            let value = (bom ? "\u{feff}" : "") + (textOverride ?? editor.text).replacingOccurrences(of: "\n", with: newline)
             data = Data(value.utf8)
         } else {
             throw TeXFailure("无法保存此格式。")

@@ -157,8 +157,19 @@ import PDFKit
         detached.future = (0..<23).map { _ in detached.revision }
         detached.boundUndo()
         test(detached.history.count + detached.future.count == 40, "undo and redo share one 40-step budget")
+        test(detached.revision.storage === detached.history.last?.storage,
+            "drawing-only revisions reuse the same PDF bytes")
         detached.history = []
         detached.future = []
+        checkDiskUndo(original)
+        if let engine = PDFObjects(original,1), let sheet = detached.current?.page(at: 1) {
+            let box = sheet.bounds(for:.cropBox)
+            let before = engine.items()
+            let image = engine.renderOnly([0],in:box,cropBox:box,scale:1)
+            let restored = engine.anotherPage(1)?.items()
+            test(image != nil && before.count > 1 && restored?.map(\.rect) == before.map(\.rect),
+                "isolated formula rendering leaves all page objects intact on reload")
+        } else { test(false,"PDF rendering fixture") }
         if let locked = PDFDocument(data: original)?.dataRepresentation(options: [
             PDFDocumentWriteOption.userPasswordOption: "Clio test",
             PDFDocumentWriteOption.ownerPasswordOption: "Clio test owner",
@@ -367,6 +378,34 @@ import PDFKit
     } catch {
         test(false, "workspace regression: " + error.localizedDescription)
     }
+}
+
+@MainActor private func checkDiskUndo(_ original: Data) {
+    let reader = Reader()
+    guard reader.load(original,page:0) else { return test(false,"disk undo fixture") }
+    var versions = [original]
+    for i in 1...4 {
+        var bytes = original
+        bytes.append(Data("\n% Revision \(i)\n".utf8))
+        guard reader.commit(bytes) else { return test(false,"disk undo commit") }
+        versions.append(bytes)
+    }
+    // Use the same allocator as a large document with scaled-down budgets.
+    reader.boundUndo(memoryLimit: 1, diskLimit: original.count * 6)
+    UndoStorage.finishPendingWrites()
+    test(reader.history.count == 4 && reader.history.allSatisfy { $0.storage.footprint.onDisk },
+        "old PDF bases spill to disk instead of collapsing to one undo step")
+    for expected in versions.dropLast().reversed() {
+        reader.undo()
+        test(reader.bytes == expected,"mapped undo restores the exact PDF")
+    }
+    for expected in versions.dropFirst() {
+        reader.undo(true)
+        test(reader.bytes == expected,"mapped redo restores the exact PDF")
+    }
+    reader.boundUndo(memoryLimit: 1,diskLimit: 0)
+    test(reader.history.count == 1 && reader.history.last?.data == versions[3],
+        "without disk space keep the most recent undo step")
 }
 
 @MainActor private func checkEditingLayout(_ r: Reader, _ qa: URL) {

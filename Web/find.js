@@ -22,10 +22,15 @@ function controls(title, step, close) {
 }
 
 // CodeMirror still owns the search state, highlighting, replace history and undo.
-export function sourcePanel(view) {
-  const step = d => { if(input.value) (d<0 ? findPrevious:findNext)(view) }
+export function sourcePanel(view, onMatchSelected) {
+  const isWriting=document.querySelector('main')?.dataset.writing==='true'
+  const step = d => {
+    if(!input.value) return
+    ;(d<0 ? findPrevious:findNext)(view)
+    onMatchSelected?.(view)
+  }
   const close = () => closeSearchPanel(view)
-  const {bar,input,count} = controls('查找源码',step,close)
+  const {bar,input,count} = controls(isWriting?'查找正文':'查找源码',step,close)
   bar.insertAdjacentHTML('beforeend',
     '<div class="find-options"><button type="button" data-action="expand" aria-expanded="false">替换</button>'+
     '<button type="button" name="caseSensitive" aria-pressed="false">区分大小写</button>'+

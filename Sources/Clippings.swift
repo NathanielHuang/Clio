@@ -57,15 +57,42 @@ struct Clipping {
     }
 }
 
-private final class ClippingPhoto: NSImageView {
+private final class ClippingPhoto: NSImageView, NSDraggingSource {
+    var beginDragPayload: (() -> (NSImage, ExcerptDragRegistry.Payload)?)?
+    private var activeToken: String?
     override var mouseDownCanMoveWindow: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2, let scroll = enclosingScrollView {
             let point = scroll.documentView?.convert(event.locationInWindow, from: nil) ?? .zero
             scroll.setMagnification(scroll.magnification > 1.01 ? 1 : 2, centeredAt: point)
+        } else if event.modifierFlags.contains(.option), let (img, payload) = beginDragPayload?() {
+            let (token, item) = ExcerptDragRegistry.pasteboardItem(for: payload)
+            activeToken = token
+            let dragItem = NSDraggingItem(pasteboardWriter: item)
+            let preview = ExcerptDragRegistry.dragImage(from: img)
+            let p = convert(event.locationInWindow, from: nil)
+            dragItem.setDraggingFrame(
+                NSRect(
+                    x: p.x - preview.size.width / 2, y: p.y - preview.size.height / 2,
+                    width: preview.size.width, height: preview.size.height),
+                contents: preview)
+            beginDraggingSession(with: [dragItem], event: event, source: self)
         } else {
             window?.performDrag(with: event)
+        }
+    }
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        .copy
+    }
+    func draggingSession(
+        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        if let token = activeToken {
+            ExcerptDragRegistry.clear(token)
+            activeToken = nil
         }
     }
 }
@@ -403,6 +430,7 @@ final class ClippingPanel: NSPanel {
         surface.jump.setAccessibilityLabel("回到" + card.jump.title)
         surface.jump.style()
         surface.photo.image = card.image
+        surface.photo.beginDragPayload = card.paper.beginDragPayload
         surface.jump.handler = jump
         surface.copyShot.handler = copy
         surface.quote.handler = note
@@ -418,6 +446,18 @@ final class ClippingPanel: NSPanel {
         surface.jump.style()
         surface.jump.setAccessibilityLabel("回到第\(clip.page+1)页")
         surface.photo.image = image ?? reader.snapshot(page, clip.rect)
+        surface.photo.beginDragPayload = { [weak reader, weak surface] in
+            guard let reader, let img = surface?.photo.image, reader.current?.allowsCopying == true,
+                let source = reader.owner ?? reader.previewOwner
+            else { return nil }
+            let payload = ExcerptDragRegistry.Payload(
+                source: source,
+                page: clipping.page,
+                fragment: clipping.fragment,
+                alt: "p.\(clipping.page + 1)",
+                exportPNG: { [weak reader] in reader.flatMap { clipping.png($0) } })
+            return (img, payload)
+        }
         surface.canCopy = reader.current?.allowsCopying == true
         surface.canQuote = surface.canCopy && (reader.owner ?? reader.previewOwner) != nil
         surface.updateMenu()

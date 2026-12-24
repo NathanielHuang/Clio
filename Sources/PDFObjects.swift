@@ -510,14 +510,16 @@ final class PDFObjects {
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         }
         if !hiddenIDs.isEmpty {
-            guard let scratch = PDFObjects(source.bytes as Data, index) else { return nil }
+            // Load an independent page object list on the same immutable
+            // revision. SetIsActive affects rendering immediately. Generating
+            // content here would write hidden objects back to the shared PDF.
+            guard let scratch = anotherPage(index) else { return nil }
             let total = max(0, FPDFPage_CountObjects(scratch.page))
             for id in hiddenIDs where id >= 0 && id < total {
                 if let obj = FPDFPage_GetObject(scratch.page, id) {
-                    _ = FPDFPageObj_SetIsActive(obj, 0)
+                    guard FPDFPageObj_SetIsActive(obj, 0) != 0 else { return nil }
                 }
             }
-            _ = FPDFPage_GenerateContent(scratch.page)
             return withExtendedLifetime(scratch) { renderBlock(scratch.page) }
         }
         return renderBlock(page)
