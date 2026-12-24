@@ -23,6 +23,7 @@ final class Desk: NSObject, NSWindowDelegate {
     var monitor: Any?, timer: Timer?
     private var chromeClick = false
     var frameBeforeFill: CGRect?
+    var desktopFill: DesktopFill?
     var updateCommands: (() -> Void)?
     var onClosed: ((Desk) -> Void)?
     var onDetachToNewWindow: ((Document) -> Void)?

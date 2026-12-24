@@ -7,6 +7,7 @@ enum ReadingTarget {
     fileprivate struct Glyph {
         let value: Unicode.Scalar
         let bounds: CGRect
+        let origin, end: CGFloat
         let baseline, size: CGFloat
     }
 
@@ -109,7 +110,10 @@ enum ReadingTarget {
                     crop)
                 guard !box.isEmpty, box.width < crop.width * 0.65 else { continue }
                 let em = max(box.height, min(150, FPDFText_GetFontSize(text, i)))
-                glyphs.append(Glyph(value: value, bounds: box, baseline: y, size: em))
+                var cell = ClioBounds()
+                let end = FPDFText_GetLooseCharBox(text, i, &cell) != 0 ? CGFloat(cell.right) : box.maxX
+                glyphs.append(Glyph(value: value, bounds: box, origin: x, end: max(box.maxX, end),
+                    baseline: y, size: em))
             }
             glyphs.sort { $0.baseline > $1.baseline }
             var start = 0
@@ -140,6 +144,53 @@ enum ReadingTarget {
             }
             return runs
         }
+
+        // Confirm the small, detached number on the printed baseline. In some TeX
+        // PDFs it is the last string on the line but the leftmost ink on the paper.
+        func numberedRows(_ page: PDFPage, reader: Reader) -> [NumberedRow] {
+            let crop = page.bounds(for: .cropBox)
+            let lines = rows(page, crop: crop, reader: reader)
+            var result = [NumberedRow]()
+            for (i, label) in lines.enumerated() where i + 1 < lines.count {
+                guard label.bounds.maxX < crop.minX + crop.width * 0.22,
+                    (1...6).contains(label.glyphs.count),
+                    label.glyphs.allSatisfy({ (48...57).contains($0.value.value) }),
+                    let number = label.glyphs.first, let first = lines[i + 1].glyphs.first,
+                    number.size < first.size * 0.75, first.origin - label.bounds.maxX > first.size * 0.35,
+                    abs(number.baseline - first.baseline) < first.size * 0.2
+                else { continue }
+                var last = first
+                for run in lines[(i + 1)...] {
+                    guard let glyph = run.glyphs.last, abs(glyph.baseline - first.baseline) < first.size * 0.2
+                    else { break }
+                    if glyph.end > last.end { last = glyph }
+                }
+                // The label uses its own small font. PDFKit reports the height of
+                // the adjacent text (and sometimes its width) for these digits.
+                let cells = label.glyphs.map { glyph in
+                    CGRect(x: glyph.origin, y: glyph.baseline - glyph.size * 0.2,
+                        width: glyph.end - glyph.origin, height: glyph.size)
+                        .union(glyph.bounds).intersection(crop)
+                }
+                let frame = cells.reduce(CGRect.null) { $0.union($1) }
+                guard !frame.isEmpty, frame.maxX < first.origin,
+                    frame.width <= number.size * CGFloat(cells.count) * 1.2 else { continue }
+                result.append(NumberedRow(label: label.key, cells: cells, frame: frame,
+                    textStart: first.origin, baseline: number.baseline, size: first.size,
+                    tail: String(last.value), tailStart: last.origin, end: min(crop.maxX, last.end)))
+            }
+            return result
+        }
+    }
+
+    struct NumberedRow {
+        let label: String
+        let cells: [CGRect]
+        let frame: CGRect
+        let textStart, baseline, size: CGFloat
+        var gutter: CGFloat { frame.maxX }
+        let tail: String
+        let tailStart, end: CGFloat
     }
 
     static func line(on page: PDFPage, near point: CGPoint, title: String? = nil, fallback: CGRect? = nil)

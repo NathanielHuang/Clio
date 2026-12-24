@@ -165,17 +165,75 @@ private final class NumberedHeading: NSView {
     }
     let area = desk.window.screen!.visibleFrame
     let original = desk.window.frame
+    guard let reader = desk.active?.visiblePDF else {
+        test(false, "PDF reader available")
+        endChecks()
+    }
+    reader.go(1)
+    reader.fit("page")
+    let page = reader.visiblePage
+    let scale = reader.pdf.scaleFactor
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    var frames = [CGRect]()
+    var scales = Set<CGFloat>()
+    let zoomObserver = NotificationCenter.default.addObserver(
+        forName: .PDFViewScaleChanged, object: reader.pdf, queue: .main
+    ) { note in
+        if let pdf = note.object as? PDFView { scales.insert(pdf.scaleFactor) }
+    }
+    let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.didResizeNotification, object: desk.window, queue: .main
+    ) { note in
+        guard let frame = (note.object as? NSWindow)?.frame else { return }
+        if frame != original && frame != area { frames.append(frame) }
+    }
+    func checkMotion(_ expanding: Bool) {
+        trace(
+            "Desktop \(expanding ? "fill" : "restore"): \(frames.count) intermediate frames, \(scales.count) scales"
+        )
+        let sign: CGFloat = expanding ? 1 : -1
+        test(
+            reduced
+                ? frames.isEmpty
+                : frames.count >= 3
+                    && zip(frames, frames.dropFirst()).allSatisfy {
+                        ($1.width - $0.width) * sign >= 0 && ($1.height - $0.height) * sign >= 0
+                    }, "window moves progressively in one direction and respects Reduce Motion")
+        frames.removeAll()
+        test(reduced || scales.count >= 3, "PDF scales during the animation instead of jumping at its end")
+        scales.removeAll()
+        test(
+            reader.visiblePage === page && desk.desktopFill == nil
+                && abs(reader.pdf.scaleFactor - (reader.fitScale(for: "page") ?? 0)) < 0.001,
+            "fit page follows the desktop transition and keeps the current page")
+    }
     doubleClick()
     later(0.32) {
+        checkMotion(true)
         test(
             !desk.window.styleMask.contains(.fullScreen) && desk.window.frame == area,
             "double-click fills visible desktop to all four edges without changing Spaces")
         doubleClick()
         later(0.32) {
+            checkMotion(false)
+            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(zoomObserver)
             test(
-                !desk.window.styleMask.contains(.fullScreen) && desk.window.frame == original,
+                !desk.window.styleMask.contains(.fullScreen) && desk.window.frame == original
+                    && abs(reader.pdf.scaleFactor - scale) < 0.001,
                 "double-click restores original desktop window position and size")
-            endChecks()
+            reader.zoom(1.4, absolute: true)
+            desk.toggleDesktopFill()
+            later(0.09) {
+                desk.toggleDesktopFill()
+                later(0.32) {
+                    test(
+                        desk.window.frame == original && desk.frameBeforeFill == nil
+                            && reader.visiblePage === page && abs(reader.pdf.scaleFactor - 1.4) < 0.001,
+                        "reversing desktop fill mid-animation restores the original frame and manual zoom")
+                    endChecks()
+                }
+            }
         }
     }
 }

@@ -151,17 +151,15 @@ final class SelectionBar: Surface {
     }
 
     // Keep the controls attached even when the TeX preview hides annotation tools.
-    func arrange(for reader: Reader, width: CGFloat) -> CGFloat {
-        arrange(allowed: reader.current?.allowsCopying == true, canMark: reader.permission, width: width)
-    }
-    func arrange(allowed: Bool, canMark: Bool, width: CGFloat) -> CGFloat {
+    func arrange(allowed: Bool, canMark: Bool, width: CGFloat, inMargin: Bool = false) -> CGFloat {
+        pin.isHidden = false
         excerpt.isHidden = !allowed
         for swatch in swatches { swatch.isHidden = !canMark }
         underline.isHidden = !canMark
         strike.isHidden = !canMark
         note.isHidden = !canMark
         copyText.isHidden = !allowed
-        rule.isHidden = !canMark || (!allowed && pin.isHidden)
+        rule.isHidden = !canMark
         var items: [NSView] = []
         if canMark {
             items += swatches
@@ -177,10 +175,16 @@ final class SelectionBar: Surface {
         func requiredWidth() -> CGFloat {
             items.filter { !$0.isHidden }.reduce(CGFloat(12)) { $0 + widthOf($1) + 2 }
         }
-        for tool in [strike, underline, note, copyText, excerpt] as [NSView] where requiredWidth() > width {
-            tool.isHidden = true
-        }
-        if requiredWidth() > width {
+        if inMargin && requiredWidth() > width {
+            // Keep Copy accessible even in a gutter too narrow for the annotation palette.
+            for item in swatches { item.isHidden = true }
+            for item in [strike, underline, note, rule] as [NSView] { item.isHidden = true }
+            if allowed && requiredWidth() > width { pin.isHidden = true }
+            if requiredWidth() > width { excerpt.isHidden = true }
+        } else if !inMargin {
+            for tool in [strike, underline, note, copyText, excerpt] as [NSView] where requiredWidth() > width {
+                tool.isHidden = true
+            }
             for swatch in swatches.dropFirst(2).reversed() where requiredWidth() > width {
                 swatch.isHidden = true
             }
@@ -203,6 +207,7 @@ extension Reader {
         floatBar.connect(self)
         floatBar.isHidden = true
         floatBar.wantsLayer = true
+        floatBar.layer?.cornerRadius = floatBar.radius
         floatBar.layer?.borderWidth = 0.7
         floatBar.layer?.shadowColor = NSColor.black.cgColor
         floatBar.layer?.shadowOffset = CGSize(width: 0, height: -2)
@@ -225,23 +230,31 @@ extension Reader {
         {
             return
         }
-        guard !editing, !cropMode, findBar.isHidden, let selection = pdf.currentSelection,
+        guard !editing, !cropMode, !pdf.selectingNumbers, findBar.isHidden, let selection = pdf.currentSelection,
             selection.string?.isEmpty == false
         else { return }
         let room = scrollHost.bounds.insetBy(dx: 4, dy: 5)
         guard room.width >= 90, room.height >= 53 else { return }
-        guard let hit = selection.pages.reversed().compactMap({ page -> CGRect? in
+        guard let rect = selection.pages.reversed().compactMap({ page -> CGRect? in
             guard page.document === current else { return nil }
             let box = scrollHost.convert(pdf.convert(selection.bounds(for: page), from: page), from: pdf)
             return room.intersects(box) ? box : nil
         }).first
         else { return }
-        let rect = hit
-        let width = floatBar.arrange(for: self, width: room.width)
+        let numbers = (selection as? PaperSelection)?.onlyNumbers == true
+        let left = max(0, rect.minX - room.minX - 8)
+        let width = floatBar.arrange(allowed: current?.allowsCopying == true, canMark: permission,
+            width: numbers ? left : room.width, inMargin: numbers)
         let height: CGFloat = 36
-        let x = max(room.minX, min(room.maxX - width, rect.midX - width / 2))
         let under = rect.minY - height - 6
-        let y = under >= room.minY ? under : min(room.maxY - height, rect.maxY + 6)
+        let beside = numbers && (left >= width || (under < room.minY && rect.maxY + height + 6 > room.maxY))
+        let preferred = numbers
+            ? (left >= width ? rect.minX - width - 8 : rect.maxX + 8)
+            : rect.midX - width / 2
+        let x = max(room.minX, min(room.maxX - width, preferred))
+        let y = beside
+            ? max(room.minY, min(room.maxY - height, rect.midY - height / 2))
+            : (under >= room.minY ? under : min(room.maxY - height, rect.maxY + 6))
         floatBar.frame = CGRect(x: x, y: y, width: width, height: height).integral
         effectiveAppearance.performAsCurrentDrawingAppearance {
             floatBar.layer?.borderColor = NSColor.separatorColor.cgColor

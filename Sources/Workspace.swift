@@ -30,7 +30,7 @@ extension Desk {
         toolbar()
     }
     func syncView(from r: Reader) {
-        guard linkedPDF, !syncingViews, !arranging, r === active?.reader, canLink,
+        guard linkedPDF, desktopFill == nil, !syncingViews, !arranging, r === active?.reader, canLink,
             let other = (r === left?.reader ? right : left)?.reader, r !== other,
             let count = other.current?.pageCount, count > 0
         else { return }

@@ -34,6 +34,49 @@ final class PageCanvas: PDFView {
         return NSCursor(image: image, hotSpot: CGPoint(x: 5, y: 19))
     }()
     private var dragStartInView: CGPoint?
+    private var dragAnchor: (PDFPage, CGPoint)?
+    private let selectionIndex = ReadingSelectionIndex()
+    private var numberDrag: ReadingSelectionIndex.NumberDrag?
+    var selectingNumbers: Bool { numberDrag != nil }
+    private var selectingAll = false
+
+    override func selectAll(_ sender: Any?) {
+        // Select All requests the entire PDF, including headers and margin labels.
+        selectingAll = true
+        defer { selectingAll = false }
+        super.selectAll(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        guard let selection = currentSelection as? PaperSelection else {
+            super.copy(sender)
+            return
+        }
+        if !selection.write(to: .general) { NSSound.beep() }
+    }
+
+    // PDFKit tracks the drag inside mouseDown. Correct each update before it is
+    // painted, including those delivered without a mouseDragged callback.
+    override var currentSelection: PDFSelection? {
+        get { super.currentSelection }
+        set {
+            if newValue == nil { numberDrag = nil }
+            var next = newValue
+            if let input = newValue, !selectingAll, input.color == nil, !(input is PaperSelection),
+                let r = host, !r.editing, !r.cropMode, r.findBar.isHidden
+            {
+                next = selectionIndex.adjusted(input, in: r)
+            }
+            let drawing = next is PaperSelection
+            let wasDrawing = super.currentSelection is PaperSelection
+            if drawing != wasDrawing {
+                host?.overlay.layer?.compositingFilter = drawing ? "multiplyBlendMode" : nil
+            }
+            super.currentSelection = next
+            if drawing || wasDrawing { host?.overlay.needsDisplay = true }
+        }
+    }
+
     func flushSelectionVisuals(for pages: [PDFPage]) {
         guard let doc = document, !pages.isEmpty else { return }
         var seen = Set<ObjectIdentifier>()
@@ -46,6 +89,13 @@ final class PageCanvas: PDFView {
         needsDisplay = true
     }
     override func setFrameSize(_ newSize: NSSize) {
+        if let r = host, !r.trail.busy, let anchor = r.desktopAnchor, bounds.size != newSize {
+            r.trail.silent {
+                super.setFrameSize(newSize)
+                r.restoreViewport(anchor, page: r.current?.page(at: anchor.page))
+            }
+            return
+        }
         let changingWidth = abs(newSize.width - bounds.width) > 0.5
         let y: CGFloat = changingWidth ? 0.5 : (isFlipped ? 0 : 1)
         guard let r = host, !r.trail.busy, r.fitting != "page", bounds.width > 80, newSize.width > 80,
@@ -60,11 +110,29 @@ final class PageCanvas: PDFView {
             anchor.restore(in: r)
         }
     }
+    private func numberHit(_ event: NSEvent) -> ReadingSelectionIndex.NumberDrag? {
+        let pos = convert(event.locationInWindow, from: nil)
+        guard let r = host, !r.editing, !r.cropMode, r.findBar.isHidden,
+            event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+            let page = page(for: pos, nearest: false)
+        else { return nil }
+        let point = convert(pos, to: page)
+        guard let hit = selectionIndex.beginNumbers(on: page, at: point, in: r),
+            page.annotation(at: point) == nil
+        else { return nil }
+        return hit
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        if let event, event.type == .leftMouseDown, numberHit(event) != nil { return true }
+        return super.acceptsFirstMouse(for: event)
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let original = super.hitTest(point) else { return nil }
-        if NSApp.currentEvent?.type == .leftMouseDown {
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown {
             host?.stage.stopSidebarMotion()
             if host?.stage.railFloats == true { return self }
+            // PDFKit's page subview can start its own text drag before PDFView receives it.
+            if event.window === window, !(original is NSScroller), numberHit(event) != nil { return self }
         }
         if host?.cropMode == true || host?.editing == true
             || NSApp.currentEvent?.modifierFlags.contains(.command) == true
@@ -161,6 +229,8 @@ final class PageCanvas: PDFView {
         }
     }
     override func mouseDown(with e: NSEvent) {
+        numberDrag = nil
+        dragAnchor = nil
         let pos = convert(e.locationInWindow, from: nil)
         guard let r = host else { return }
         r.userFocused?()
@@ -188,7 +258,20 @@ final class PageCanvas: PDFView {
             return
         }
         if r.annotationPopover.isShown { r.annotationPopover.close() }
+        if let drag = numberHit(e),
+            let initial = selectionIndex.numbers(drag, through: drag.page, at: convert(pos, to: drag.page), in: r)
+        {
+            window?.makeFirstResponder(self)
+            numberDrag = drag
+            currentSelection = initial
+            return
+        }
         dragStartInView = pos
+        if e.clickCount == 1, e.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+            let page = page(for: pos, nearest: false)
+        {
+            dragAnchor = (page, convert(pos, to: page))
+        }
         let priorPages = (currentSelection?.pages ?? []) + r.lastSelectionPages
         r.floatBar.isHidden = true
         super.mouseDown(with: e)
@@ -196,7 +279,20 @@ final class PageCanvas: PDFView {
         let dropped = priorPages.filter { !activeIDs.contains(ObjectIdentifier($0)) }
         if !dropped.isEmpty { flushSelectionVisuals(for: dropped) }
     }
+    private func extendNumbers(_ event: NSEvent) {
+        guard let drag = numberDrag, let r = host else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let page = page(for: point, nearest: true),
+            let selection = selectionIndex.numbers(drag, through: page, at: convert(point, to: page), in: r)
+        else { return }
+        currentSelection = selection
+    }
     override func mouseDragged(with e: NSEvent) {
+        if selectingNumbers {
+            if !bounds.contains(convert(e.locationInWindow, from: nil)) { _ = documentView?.autoscroll(with: e) }
+            extendNumbers(e)
+            return
+        }
         if host?.cropMode == true {
             host?.dragCrop(convert(e.locationInWindow, from: nil))
             return
@@ -208,6 +304,13 @@ final class PageCanvas: PDFView {
         super.mouseDragged(with: e)
     }
     override func mouseUp(with e: NSEvent) {
+        defer { dragAnchor = nil }
+        if selectingNumbers {
+            extendNumbers(e)
+            numberDrag = nil
+            host?.selectText()
+            return
+        }
         if host?.cropMode == true {
             host?.finishCrop()
             trackCrop(e)
@@ -223,6 +326,12 @@ final class PageCanvas: PDFView {
         let priorPages = host?.lastSelectionPages ?? []
         super.mouseUp(with: e)
         guard let r = host else { return }
+        if moved >= 2, !(currentSelection is PaperSelection), r.findBar.isHidden,
+            let (page, start) = dragAnchor, page.document === document,
+            let letter = selectionIndex.lastLetter(on: page, from: start, to: convert(pos, to: page), in: r)
+        {
+            currentSelection = letter
+        }
         let activeIDs = Set((currentSelection?.pages ?? []).map(ObjectIdentifier.init))
         let dropped = priorPages.filter { !activeIDs.contains(ObjectIdentifier($0)) }
         if !dropped.isEmpty { flushSelectionVisuals(for: dropped) }
@@ -237,6 +346,11 @@ final class PageCanvas: PDFView {
     }
     override func keyDown(with e: NSEvent) {
         if e.keyCode == 53 {
+            if selectingNumbers {
+                numberDrag = nil
+                host?.clearPDFSelection()
+                return
+            }
             host?.cancel()
             return
         }
@@ -672,7 +786,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         if !floatBar.isHidden { selectText() }
         if cropMode { positionCropBar() }
         if editing { editSession.position() }
-        guard fitting != "manual" else { return }
+        guard fitting != "manual", desktopAnchor == nil else { return }
         resizeTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let r = self, r.window != nil, r.pdf.bounds.width > 80, r.fitting != "manual" else { return }
@@ -1146,7 +1260,18 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     private var changingSidebar = false
     private var sidebarPosition: (viewport: CGRect, point: ReadingPosition)?
 
-    private func sidebarAnchor() -> ReadingPosition? {
+    fileprivate var desktopAnchor: ReadingPosition? {
+        (owner ?? previewOwner)?.desk?.desktopFill?.anchors[ObjectIdentifier(self)]
+    }
+
+    func windowResizeAnchor() -> ReadingPosition? {
+        stage.stopSidebarMotion()
+        resizeTask?.cancel()
+        resizeTask = nil
+        return viewportAnchor()
+    }
+
+    private func viewportAnchor() -> ReadingPosition? {
         // PDFKit clamps the scroll origin when a spread or the whole document
         // fits. Reuse the original point only until the reader scrolls away.
         if let saved = sidebarPosition, saved.viewport == clip?.bounds,
@@ -1165,6 +1290,17 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
             }
         }
         return ReadingPosition(self)
+    }
+
+    // Keep one paper point throughout the transition, even when PDFKit temporarily
+    // clamps the scroll position. Waiting for the usual resize debounce causes a second jump.
+    fileprivate func restoreViewport(_ anchor: ReadingPosition?, page: PDFPage?) {
+        if fitting != "manual", let scale = fitScale(for: fitting, page: page),
+            abs(pdf.scaleFactor - scale) > 0.0001
+        {
+            pdf.scaleFactor = scale
+        }
+        anchor?.restore(in: self)
     }
 
     func setNavigator(_ shown: Bool, mode: ReadingNavigator.Mode? = nil, animated: Bool = true) {
@@ -1197,7 +1333,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     // Resolve the new width, zoom and reading point in a single layout pass.
     // The 60 ms window-resize debounce must not re-fit the page a second time.
     private func layoutSidebar(_ nav: ReadingNavigator, shown: Bool) {
-        let anchor = sidebarAnchor()
+        let anchor = viewportAnchor()
         let page = anchor.flatMap { current?.page(at: $0.page) } ?? visiblePage
         let oldSize = pdf.bounds.size
         changingSidebar = true
@@ -1209,15 +1345,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
             guard oldSize != pdf.bounds.size else { return }
             resizeTask?.cancel()
             resizeTask = nil
-            if fitting != "manual", let scale = fitScale(for: fitting, page: page),
-                abs(pdf.scaleFactor - scale) > 0.0001
-            {
-                pdf.scaleFactor = scale
-            }
-            if let anchor {
-                anchor.restore(in: self)
-                if let clip { sidebarPosition = (clip.bounds, anchor) }
-            }
+            restoreViewport(anchor, page: page)
+            if let anchor, let clip { sidebarPosition = (clip.bounds, anchor) }
         }
         changingSidebar = false
         if oldSize != pdf.bounds.size {
@@ -1295,6 +1424,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         }
     }
     func paint() {
+        (pdf.currentSelection as? PaperSelection)?.paint(in: self)
         if let (p, box) = focusRect, focusAlpha > 0.01, p.document === current,
             pdf.visiblePages.contains(p)
         {

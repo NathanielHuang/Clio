@@ -669,5 +669,5 @@ import WebKit
     }
     reader.trail.reset()
     reader.go(1)
-    later(0.24) { done() }
+    checkReadingSelection(desk) { later(0.12) { done() } }
 }

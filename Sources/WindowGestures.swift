@@ -1,6 +1,12 @@
 import AppKit
 import PDFKit
 
+final class DesktopFill {
+    let expanding: Bool
+    var anchors = [ObjectIdentifier: ReadingPosition]()
+    init(expanding: Bool) { self.expanding = expanding }
+}
+
 extension Desk {
     // AppKit's zoom and tiling can leave margins, and fullscreen creates a new Space.
     // The visible frame already excludes the Dock and menu bar on the current display.
@@ -9,27 +15,49 @@ extension Desk {
             let area = window.screen?.visibleFrame
         else { return }
         let current = window.frame
-        let filled =
-            abs(current.minX - area.minX) < 1 && abs(current.maxX - area.maxX) < 1
-            && abs(current.minY - area.minY) < 1 && abs(current.maxY - area.maxY) < 1
+        func fillsScreen(_ frame: CGRect) -> Bool {
+            abs(frame.minX - area.minX) < 1 && abs(frame.maxX - area.maxX) < 1
+                && abs(frame.minY - area.minY) < 1 && abs(frame.maxY - area.maxY) < 1
+        }
+        // The animator can reverse in flight. Never save a midway frame as the restore size.
+        let filled = desktopFill?.expanding ?? fillsScreen(current)
         let target: CGRect
         if filled {
             let fallback = area.insetBy(
                 dx: min(130, max(0, (area.width - window.minSize.width) / 2)),
                 dy: min(76, max(0, (area.height - window.minSize.height) / 2)))
             let candidate = WindowLayout.fitted(frameBeforeFill ?? fallback, in: area)
-            let stillFilled =
-                abs(candidate.minX - area.minX) < 1 && abs(candidate.maxX - area.maxX) < 1
-                && abs(candidate.minY - area.minY) < 1 && abs(candidate.maxY - area.maxY) < 1
-            target = stillFilled ? fallback : candidate
-            frameBeforeFill = nil
+            target = fillsScreen(candidate) ? fallback : candidate
         } else {
-            frameBeforeFill = current
+            if desktopFill == nil { frameBeforeFill = current }
             target = area
         }
-        window.setFrame(target, display: true)
-        fitWindowOnScreen()
-        placeViews()
+        let motion = DesktopFill(expanding: !filled)
+        if !showingHome {
+            for reader in visible.compactMap(\.visiblePDF) {
+                let key = ObjectIdentifier(reader)
+                motion.anchors[key] = desktopFill?.anchors[key] ?? reader.windowResizeAnchor()
+            }
+        }
+        desktopFill = motion
+        let finish = { [weak self] in
+            guard let self, self.desktopFill === motion else { return }
+            self.fitWindowOnScreen()
+            self.placeViews()
+            self.root.layoutSubtreeIfNeeded()
+            self.desktopFill = nil
+            if filled { self.frameBeforeFill = nil }
+        }
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            window.setFrame(target, display: true)
+            finish()
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.08, 0.25, 1)
+            window.animator().setFrame(target, display: true)
+        } completionHandler: { finish() }
     }
 
     func isWindowChrome(_ point: CGPoint) -> Bool {
