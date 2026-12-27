@@ -26,7 +26,7 @@ struct TeXFailure: LocalizedError {
 }
 // A successful but already superseded build may never reach the screen.
 // Keep the displayed PDF and its SyncTeX map together until both are released.
-final class TeXSnapshot {
+final class TeXSnapshot: Sendable {
     let pdf: URL
     let bibliography: Data?
     init(_ data: Data, from output: URL, name: String, in cache: URL? = nil, includeBibliography: Bool = false)
@@ -43,7 +43,7 @@ final class TeXSnapshot {
     }
     deinit { try? fm.removeItem(at: pdf.folder) }
 }
-struct TeXProduct {
+struct TeXProduct: Sendable {
     let data: Data
     let snapshot: TeXSnapshot
     var pdf: URL { snapshot.pdf }
@@ -620,6 +620,10 @@ struct TeXInputs {
         if changedExternal != nil { throw TeXFailure("打包期间工程外的文件发生变化。") }
     }
 
+    func reads(_ target: URL) -> Bool {
+        guard let version = FileVersion(target) else { return false }
+        return recordedInputs.contains { $0.ext == "pdf" && FileVersion($0) == version }
+    }
     var sourceText: String? { dependencies[source]?.contents }
     func matchesSource(_ text: String) -> Bool { SourceFile.same(sourceText, text) }
 

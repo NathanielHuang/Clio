@@ -31,6 +31,8 @@ final class Editor: NSView, NSSplitViewDelegate {
                     js("setTitle(" + json(file?.stem ?? "") + ")")
                 }
                 if kind == "tex" {
+                    trustedMain = nil
+                    savePermission = nil
                     refreshTeXIndex()
                     if product == nil {
                         scrollIndex = nil
@@ -101,6 +103,8 @@ final class Editor: NSView, NSSplitViewDelegate {
     var pending: DispatchWorkItem?, syncWork: DispatchWorkItem?, requestedLine: Int?
     var queueAgain = false, issue = "", buildToken = 0
     var runner = TeXProcess()
+    var pdfSave: TeXPDFSave?
+    private var savePermission: (root: URL, allowed: Bool)?
 
     let texStage = TeXStage()
     private var texTreeFloats = false
@@ -1129,6 +1133,22 @@ final class Editor: NSView, NSSplitViewDelegate {
             }
         }
     }
+    func savePDF(for document: Document, source: URL, version: FileVersion) {
+        TeXPDFSave(TeXBuild(self, source: source), in: document, version: version).start()
+    }
+    // Pausing live updates and allowing compilation on explicit save are
+    // separate choices. Never extend trust to a different % !TEX root.
+    func allowBuildOnSave(_ root: URL) -> Bool {
+        if live && trustedMain == root { return true }
+        if savePermission?.root != root {
+            let allowed = confirm("保存时编译“\(root.name)”？",
+                "源码已保存。Clio会调用本机TeX Live更新同名PDF，关闭shell-escape。请只编译可信项目。\n\n\(root.path)",
+                buttons: ["仅保存源码", "编译并更新PDF"]) == 1
+            savePermission = (root, allowed)
+        }
+        return savePermission?.allowed == true
+    }
+
     func build() {
         guard let url = file, kind == "tex" else { return }
         pending?.cancel()
@@ -1137,7 +1157,8 @@ final class Editor: NSView, NSSplitViewDelegate {
             queueAgain = true
             return
         }
-        if live { trustedMain = (root ?? TeXProcess.root(url, text)).normalized }
+        let job = pdfSave.flatMap { $0.needsBuild ? $0.job : nil } ?? TeXBuild(self, source: url)
+        if live { trustedMain = job.root }
         // Retain the latest request; the just-launched job publishes a new SyncTeX file.
         syncWork?.cancel()
         syncID &+= 1
@@ -1146,32 +1167,41 @@ final class Editor: NSView, NSSplitViewDelegate {
         banner.isHidden = true
         let token = buildToken
         let engine = runner
-        let snapshot = text
-        let target = compiler
-        let main = root
-        let openFiles = projectBuffers?() ?? [:]
+        let snapshot = job.text
+        let target = job.compiler
+        let main = job.main
+        let openFiles = job.buffers
         let previous = product
         note.stringValue = "正在排版…"
         notifyStatus()
         engine.queue.async { [weak self] in
             let output = Result {
                 let result = try engine.build(
-                    source: url, text: snapshot, compiler: target, main: main, others: openFiles)
+                    source: url, text: snapshot, compiler: target, main: job.root, others: openFiles)
                 let samePDF = previous?.data == result.data
-                let current = result.inputs.matches(
-                    source: url, text: snapshot, compiler: target, main: main, others: openFiles)
+                let current = job.matches(result)
                 return (result, TeXScrollIndex(result), samePDF, current)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, token == self.buildToken else { return }
                 self.busy = false
                 let changed = !SourceFile.same(snapshot, self.text) || target != self.compiler || main != self.root
+                    || job.root != (self.root ?? TeXProcess.root(url, self.text)).normalized
+                // Publication follows the saved revision even when it is
+                // already too old to display in the live preview.
+                if let save = self.pdfSave, save.needsBuild, save.job.same(as: job) {
+                    switch output {
+                    case .success(let (result, _, _, _)): save.publish(result)
+                    case .failure: save.finish()
+                    }
+                }
                 var displayedCurrent = false
                 let repeatBuild = self.queueAgain || (changed && self.live && self.pending == nil)
                 self.queueAgain = false
                 switch output {
                 case .success(let (result, index, samePDF, verified)):
-                    let now = self.projectBuffers?() ?? [:]
+                    var now = self.projectBuffers?() ?? [:]
+                    now.removeValue(forKey: url)
                     let current =
                         !changed && self.file == url
                         && (SourceFile.same(openFiles, now)
@@ -1219,8 +1249,11 @@ final class Editor: NSView, NSSplitViewDelegate {
                 case .failure(let e):
                     if !changed || !repeatBuild { self.failed(e.localizedDescription) }
                 }
-                if repeatBuild && !self.composing {
+                if self.pdfSave?.needsBuild == true {
                     self.build()
+                } else if repeatBuild && !self.composing {
+                    if self.live && changed { self.scheduleAutomaticBuild() }
+                    else { self.build() }
                 } else {
                     self.notifyStatus(current: displayedCurrent)
                 }

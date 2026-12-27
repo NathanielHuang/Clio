@@ -31,6 +31,8 @@ import WebKit
                 Task { @MainActor in
                     do { try await checkTeXCenters(desk, qa) }
                     catch { test(false, "TeX center checks \(error)") }
+                    do { try await checkTeXSave(desk, qa) }
+                    catch { test(false, "TeX save checks \(error)") }
                     done()
                 }
             }

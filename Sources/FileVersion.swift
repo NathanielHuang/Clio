@@ -1,6 +1,6 @@
 import Foundation
 
-struct FileVersion: Equatable {
+struct FileVersion: Equatable, Codable {
     let modified: Date
     let size: UInt64
     let inode: UInt64

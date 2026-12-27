@@ -356,6 +356,12 @@ final class Document {
         e.build()
     }
     private var saveRequest = 0
+    private func saveFromEditor(as copy: Bool, paths: [NSRange]) {
+        guard save(as: copy, imagePaths: paths), !copy, kind == "tex", !sample, !external,
+            let file, let diskVersion, !changedOnDisk, !dirty, let editor
+        else { return }
+        editor.savePDF(for: self, source: file, version: diskVersion)
+    }
     func saveInteractive(as copy: Bool = false) {
         if let ed = editor, ed.ready {
             saveRequest &+= 1
@@ -364,10 +370,10 @@ final class Document {
             ed.flushInput(includeImages: images) { [weak self] ok, paths in
                 guard let self, self.saveRequest == request else { return }
                 guard ok else { NSSound.beep(); return }
-                _ = self.save(as: copy, imagePaths: paths)
+                self.saveFromEditor(as: copy, paths: paths)
             }
         } else {
-            _ = save(as: copy)
+            saveFromEditor(as: copy, paths: [])
         }
     }
     @discardableResult func save(as copy: Bool = false, imagePaths: [NSRange] = []) -> Bool {
@@ -432,6 +438,7 @@ final class Document {
             } else if let ed = editor {
                 if normalizedTarget != file {
                     if file != nil { ed.markdown?.detachSavedImages() }
+                    ed.pdfSave = nil
                     ed.runner.cancel()
                     ed.root = nil
                     ed.live = false
@@ -475,6 +482,11 @@ final class Document {
     }
     func closeIfNeeded() -> Bool {
         guard !refreshing else { return false }
+        if let save = editor?.pdfSave {
+            guard confirm("正在更新“\(save.target.name)”", "源码已保存。现在关闭将取消这次PDF更新。",
+                buttons: ["继续等待", "取消更新并关闭"]) == 1 else { return false }
+            if editor?.pdfSave === save { editor?.pdfSave = nil }
+        }
         if editor?.composing == true {
             desk?.window.makeFirstResponder(nil)
             NSSound.beep()
