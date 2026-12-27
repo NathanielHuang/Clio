@@ -134,7 +134,7 @@ final class Editor: NSView, NSSplitViewDelegate {
     private var waiting: SyncIntent?
     private(set) var composing = false
     private enum SyncIntent {
-        case source(Int, Int)
+        case source(Int, Int, Double)
         case page(Int, CGPoint)
     }
     private var scrollIndex: TeXScrollIndex?
@@ -821,7 +821,7 @@ final class Editor: NSView, NSSplitViewDelegate {
                     onCompile?()
                     guard busy else { return }
                 }
-                enqueue(.source(line, info["column"] as? Int ?? 1))
+                enqueue(.source(line, info["column"] as? Int ?? 1, info["fraction"] as? Double ?? 0))
             }
         case "source":
             if mode == 2 { setMode(modeBeforeComparison == nil ? 1 : 0) }
@@ -916,7 +916,7 @@ final class Editor: NSView, NSSplitViewDelegate {
         }
         js("command(" + json(cmd) + ")")
     }
-    func jump(_ n: Int, select: Bool = true) {
+    func jump(_ n: Int, select: Bool = true, fraction: Double = 0) {
         if !ready {
             requestedLine = n
             return
@@ -926,7 +926,7 @@ final class Editor: NSView, NSSplitViewDelegate {
             activatePane(false)
             window?.makeFirstResponder(web)
         }
-        js("jump(\(n),\(select))")
+        js("jump(\(n),\(select),\(fraction))")
     }
     func preparePrint(_ completion: @escaping (Int?) -> Void) {
         guard ready else {
@@ -1194,7 +1194,9 @@ final class Editor: NSView, NSSplitViewDelegate {
                             DispatchQueue.main.async { [weak self, weak r] in
                                 guard let self, self.product?.snapshot === result.snapshot else { return }
                                 r?.suppression = .distantPast
-                                self.installScrollIndex(align: !reuse && !self.previewHasFocus)
+                                // Reader restored the visible page and point. A new map
+                                // should guide the next scroll, not move the paper again.
+                                self.installScrollIndex(align: !keep && !self.previewHasFocus)
                             }
                             if !keep {
                                 later(0.06) { [weak self, weak r] in
@@ -1355,10 +1357,11 @@ final class Editor: NSView, NSSplitViewDelegate {
         } else {
             fromPage = 0
         }
+        let index = scrollIndex
         let task = DispatchWorkItem { [weak self] in
             switch intent {
-            case .source(let line, let column):
-                let result = product.forward(line, column: column)
+            case .source(let line, let column, let fraction):
+                let result = index?.forward(line, fraction: fraction) ?? product.forward(line, column: column)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.syncID == id, self.window != nil else { return }
                     self.waiting = nil
@@ -1368,18 +1371,20 @@ final class Editor: NSView, NSSplitViewDelegate {
                     let box = CGRect(
                         x: bounds.minX + rect.minX, y: bounds.maxY - rect.minY, width: max(rect.width, 18),
                         height: rect.height)
-                    let focus = ReadingTarget.line(
+                    let focus = box.height > 36 ? box : ReadingTarget.line(
                         on: page, near: CGPoint(x: box.midX, y: box.midY), fallback: box)
-                    reader.show(page, focus)
+                    reader.scrollTo(page: page, rect: focus, centered: true)
                 }
-            case .page(let index, let pt):
-                let result = product.backward(index, pt.x, fromPage - pt.y)
+            case .page(let page, let pt):
+                let y = fromPage - pt.y
+                let result = product.backward(page, pt.x, y)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.syncID == id, self.window != nil else { return }
                     self.waiting = nil
                     guard let (url, line) = result else { return }
                     if url == product.source {
-                        self.jump(line)
+                        let hit = index?.backward(line, page: page, y: y)
+                        self.jump(hit?.line ?? line, fraction: hit?.fraction ?? 0)
                     } else if url.path.hasPrefix(product.directory.path + "/"),
                         ["tex", "latex"].contains(url.ext)
                     {

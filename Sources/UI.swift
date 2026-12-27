@@ -87,8 +87,9 @@ final class SingleAxisScrollView: NSScrollView {
 }
 
 extension NSView {
-    func fill(_ child: NSView, _ p: CGFloat = 0) {
-        addSubview(child)
+    func fill(_ child: NSView, _ p: CGFloat = 0, below sibling: NSView? = nil) {
+        if let sibling { addSubview(child, positioned: .below, relativeTo: sibling) }
+        else { addSubview(child) }
         child.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             child.leftAnchor.constraint(equalTo: leftAnchor, constant: p),

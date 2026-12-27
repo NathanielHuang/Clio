@@ -620,7 +620,8 @@ struct TeXInputs {
         if changedExternal != nil { throw TeXFailure("打包期间工程外的文件发生变化。") }
     }
 
-    func matchesSource(_ text: String) -> Bool { SourceFile.same(dependencies[source]?.contents, text) }
+    var sourceText: String? { dependencies[source]?.contents }
+    func matchesSource(_ text: String) -> Bool { SourceFile.same(sourceText, text) }
 
     func matches(source: URL, text: String, compiler: Compiler, main: URL?, others: [URL: String]) -> Bool {
         // A keypress normally differs from the staged buffer. Reject it

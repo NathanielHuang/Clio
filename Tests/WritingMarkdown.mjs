@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {renderBlocks} from '../Web/markdown.js'
-import {scrollMap} from '../Web/scroll.js'
+import {scrollMap,texScrollMap} from '../Web/scroll.js'
 import {texCompletionSource,definition} from '../Web/texComplete.js'
 
 for(const points of [
@@ -22,6 +22,30 @@ for(const points of [
 }
 assert.equal(scrollMap([[0.35,0.5]])(0.35),0.5)
 console.log('双向滚动曲线单调性、往返位置和异常锚点验证通过。')
+
+// The source and PDF viewports show different fractions of the document.
+// A deferred figure on line 2 must not push lines 3 and 4 down with it.
+{
+  const lines=[null,{top:390,height:20},{top:490,height:20},{top:590,height:20},
+    {top:790,height:20},{top:900,height:200}]
+  const points=[[1,.26],[2,.89],[3,.42],[4,.58],[5,.7,.25],[5,.78,.75]]
+  const {map}=texScrollMap({points,range:[0,1],ratio:.2},1000,400,n=>lines[n])
+  for(const [x,y] of [[0,0],[.2,.2],[.4,.4],[.6,.6],[.75,.75],[.85,.85],[1,1]]) {
+    assert(Math.abs(map(x)-y)<1e-6)
+    assert(Math.abs(map(y,true)-x)<1e-6)
+  }
+  const short=texScrollMap({points:[],range:[.5,.6],ratio:.2},1000,400)
+  assert.equal(short.start,short.end)
+  assert(Math.abs(short.start-.5625)<1e-6)
+  const gap=texScrollMap({points:[[1,.2],[2,.25],[3,.68],[4,.78]],range:[0,1],ratio:.2},
+    1000,400,n=>lines[n]).map
+  for(let i=0;i<1000;i++) {
+    const y=gap(i/1000)
+    assert(gap((i+1)/1000)>y && gap((i+1)/1000)-y<.006)
+    assert(Math.abs(gap(y,true)-i/1000)<1e-6)
+  }
+}
+console.log('TeX双向中心对齐、延后排版的浮动图、长行折行和短子文件定位验证通过。')
 
 const html=s=>renderBlocks(s).join('\n')
 const countMath=markup=>markup.match(/class="katex"/g)?.length ?? 0

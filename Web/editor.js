@@ -8,7 +8,7 @@ import {ink,texLanguage,sourceMarkdown,fileLanguage} from './syntax.js'
 import {autocompletion} from '@codemirror/autocomplete'
 import {sourcePanel,previewFinder} from './find.js'
 import {renderArticle,revealDetails} from './markdown.js'
-import {scrollMap} from './scroll.js'
+import {scrollMap,texScrollMap} from './scroll.js'
 import {texCompletionSource,definition} from './texComplete.js'
 import {
   commitActiveTableDraft,
@@ -91,6 +91,10 @@ let texIdx={labels:[],cites:[]}, diskRestoreTicket=0
 
 const cursorLine=()=>view.state.doc.lineAt(view.state.selection.main.head).number
 const line=n=>view.state.doc.line(Math.max(1,Math.min(view.state.doc.lines,n)))
+function requestJump(pos) {
+  const l=view.state.doc.lineAt(pos)
+  send('jump',{line:l.number,column:pos-l.from+1,fraction:(pos-l.from)/Math.max(1,l.length)})
+}
 function focusPane(name) {
   if(active===name) return
   active=name
@@ -219,32 +223,27 @@ function mapping(src,srcMax,outMax) {
   const key=[srcMax,src.clientWidth,src.clientHeight,outMax,
     pdf?tex.ratio:preview.clientHeight,pdf?0:preview.clientWidth]
   if(curve && key.every((v,i)=>v===curve.key[i])) return curve
-  const list=pdf?tex.points:anchors
-  const pad=view.documentPadding.top-src.clientHeight*0.24
-  const offset=pdf?0:preview.scrollTop-preview.getBoundingClientRect().top-preview.clientHeight*0.24
-  const points=[]
-  const stride=Math.max(1,Math.ceil(list.length/1024))
-  const doc=view.state.doc
-  let start=0,end=1
+  const padding=view.documentPadding.top
   if(pdf) {
-    start=Math.min(1,tex.range[0]/(1-tex.ratio))
-    end=Math.max(0,(tex.range[1]-tex.ratio)/(1-tex.ratio))
-    if(end<=start) {
-      // A short included file can fit entirely within a single viewport.
-      const center=Math.min(1,Math.max(0,((tex.range[0]+tex.range[1])-tex.ratio)/(2*(1-tex.ratio))))
-      start=end=center
-    }
+    const doc=view.state.doc
+    const mapping=texScrollMap(tex,srcMax,src.clientHeight,n=>{
+      if(n>doc.lines) return null
+      const block=view.lineBlockAt(doc.line(n).from)
+      return {top:block.top+padding,height:block.height}
+    })
+    return curve={key,...mapping}
   }
-  if(end===start) return curve={key,map:scrollMap([]),start,end}
-  for(let i=0;i<list.length;i+=stride) {
-    const a=list[i]
-    if(pdf && a[0]>doc.lines) break
-    const sourceY=view.lineBlockAt(line(pdf?a[0]:a.line).from).top+pad
-    const dest=pdf ? (a[1]-tex.ratio*0.24)/(1-tex.ratio)
-                   : (a.node.getBoundingClientRect().top+offset)/outMax
-    points.push([sourceY/srcMax,(dest-start)/(end-start)])
+  const pad=padding-src.clientHeight*0.24
+  const offset=preview.scrollTop-preview.getBoundingClientRect().top-preview.clientHeight*0.24
+  const points=[]
+  const stride=Math.max(1,Math.ceil(anchors.length/1024))
+  for(let i=0;i<anchors.length;i+=stride) {
+    const a=anchors[i]
+    const sourceY=view.lineBlockAt(line(a.line).from).top+pad
+    const dest=(a.node.getBoundingClientRect().top+offset)/outMax
+    points.push([sourceY/srcMax,dest])
   }
-  return curve={key,map:scrollMap(points),start,end}
+  return curve={key,map:scrollMap(points),start:0,end:1}
 }
 function sync(from,force=false) {
   if(!view || restoring || !linked || (!force && isEcho(from))) return
@@ -477,7 +476,7 @@ function create(text,k,mode,token=0,extension='',writing=false) {
         const target=definition(l.text,pos-l.from,texIdx)
         if(target) {send('definition',{file:target.file,line:target.line||1});return}
       }
-      send('jump',{line:l.number,column:pos-l.from+1})
+      requestJump(pos)
     }
     view.contentDOM.addEventListener('click',locateSource)
     view.contentDOM.addEventListener('dblclick',locateSource)
@@ -487,13 +486,14 @@ function create(text,k,mode,token=0,extension='',writing=false) {
   if(k==='md') outlineTracker.flush(view,session,true)
   if(mode!==0) paint()
 }
-function jump(n,select=true) {
+function jump(n,select=true,fraction=0) {
   cancelRestore()
   if(!view) return
   resetSync()
   const l=line(n)
   silence('source',320)
-  const effect=EditorView.scrollIntoView(l.from,{y:select?'center':'start',yMargin:select?8:Math.round(view.scrollDOM.clientHeight*.16)})
+  const at=l.from+Math.round(l.length*fraction)
+  const effect=EditorView.scrollIntoView(at,{y:select?'center':'start',yMargin:select?8:Math.round(view.scrollDOM.clientHeight*.16)})
   view.dispatch({...(select?{selection:EditorSelection.range(l.from,l.to)}:{}),effects:effect})
   if(select) view.focus()
   view.coordsAtPos(l.from)
@@ -977,7 +977,7 @@ function command(action) {
   case 'redo': redo(view);break
   case 'jump':
     if(kind==='md') locateLine(cursorLine())
-    else if(kind==='tex') send('jump',{line:cursorLine()})
+    else if(kind==='tex') requestJump(view.state.selection.main.head)
     break
   case 'focus':focusSource();break
   case 'focusPreview':focusPreview();break

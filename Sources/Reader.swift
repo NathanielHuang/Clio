@@ -1,7 +1,7 @@
 import AppKit
 import PDFKit
 
-final class PageCanvas: PDFView {
+class PageCanvas: PDFView {
     weak var host: Reader?
     // The clear ring is the hotspot. Keep the eraser itself off the stroke.
     static let eraserCursor: NSCursor = {
@@ -127,7 +127,8 @@ final class PageCanvas: PDFView {
         return super.acceptsFirstMouse(for: event)
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let original = super.hitTest(point) else { return nil }
+        // A retiring TeX preview only supplies pixels, never input.
+        guard host != nil, let original = super.hitTest(point) else { return nil }
         if let event = NSApp.currentEvent, event.type == .leftMouseDown {
             host?.stage.stopSidebarMotion()
             if host?.stage.railFloats == true { return self }
@@ -583,7 +584,8 @@ final class EditStrip: NSStackView {
 }
 
 final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
-    let pdf = PageCanvas(), overlay = InkOverlay()
+    private(set) var pdf = PageCanvas()
+    let overlay = InkOverlay()
     let scrollHost = NSView(), thumbs = PDFThumbnailView()
     let stage = ReadingStage()
     let readingGeometry = ReadingTarget.Geometry()
@@ -685,16 +687,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
     init(preview: Bool = false) {
         self.preview = preview
         super.init(frame: NSRect(x: 0, y: 0, width: 760, height: 620))
-        pdf.host = self
-        // PDFKit normally claims Finder file drops before the workspace can open a tab.
-        pdf.unregisterDraggedTypes()
         overlay.reader = self
         overlay.wantsLayer = true
-        pdf.displayMode = .singlePageContinuous
-        pdf.displaysPageBreaks = true
-        pdf.pageShadowsEnabled = true
-        pdf.backgroundColor = canvasTone
-        pdf.displaysAsBook = false
         scrollHost.fill(pdf)
         scrollHost.fill(overlay)
         stage.reader = self
@@ -737,6 +731,17 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
         palette.toolTip = "颜色"
         palette.wide(24).high(24)
         configureSelectionTools()
+        connectCanvas(.singlePageContinuous)
+    }
+    private func connectCanvas(_ mode: PDFDisplayMode) {
+        pdf.host = self
+        // PDFKit normally claims Finder file drops before the workspace can open a tab.
+        pdf.unregisterDraggedTypes()
+        pdf.displayMode = mode
+        pdf.displaysPageBreaks = true
+        pdf.pageShadowsEnabled = true
+        pdf.backgroundColor = canvasTone
+        pdf.displaysAsBook = false
         let n = NotificationCenter.default
         pdf.postsFrameChangedNotifications = true
         n.addObserver(
@@ -744,6 +749,26 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
         n.addObserver(self, selector: #selector(metrics), name: .PDFViewPageChanged, object: pdf)
         n.addObserver(self, selector: #selector(metrics), name: .PDFViewScaleChanged, object: pdf)
         n.addObserver(self, selector: #selector(selectText), name: .PDFViewSelectionChanged, object: pdf)
+    }
+
+    private func preparePreview(keep: Bool) {
+        guard keep, current != nil, window?.isVisible == true, !pdf.isHiddenOrHasHiddenAncestor,
+            !pdf.visibleRect.isEmpty else {
+            (pdf as? TeXPreviewCanvas)?.reveal()
+            return
+        }
+        let old = pdf
+        let focused = (window?.firstResponder as? NSView)?.isDescendant(of: old) == true
+        NotificationCenter.default.removeObserver(self, name: nil, object: old)
+        old.host = nil
+        old.document?.delegate = nil
+        let next = TeXPreviewCanvas(frame: old.frame)
+        pdf = next
+        connectCanvas(old.displayMode)
+        scrollHost.fill(next, below: old)
+        next.prepare(behind: old)
+        if thumbs.pdfView === old { thumbs.pdfView = next }
+        if focused { window?.makeFirstResponder(next) }
     }
     required init?(coder: NSCoder) { fatalError() }
     deinit {
@@ -932,7 +957,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
         RunLoop.main.add(timer, forMode: .common)
         focusTimer = timer
     }
-    func scrollTo(page p: PDFPage, rect: CGRect, flash: Bool = true, recordTrail: Bool = true) {
+    func scrollTo(page p: PDFPage, rect: CGRect, flash: Bool = true, recordTrail: Bool = true,
+        centered: Bool = false) {
         refreshID += 1
         suppression = Date().addingTimeInterval(0.55)
         let action = {
@@ -945,13 +971,12 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
                 {
                     self.pdf.go(to: p)
                 }
-                let desiredY =
-                    self.pdf.isFlipped ? self.pdf.bounds.height * 0.38 : self.pdf.bounds.height * 0.62
+                let desiredY = self.pdf.bounds.height * (self.pdf.isFlipped ? 0.38 : 0.62)
                 let seen = clip.convert(
                     self.pdf.convert(CGPoint(x: rect.midX, y: rect.midY), from: p), from: self.pdf)
                 let desired = clip.convert(CGPoint(x: self.pdf.bounds.midX, y: desiredY), from: self.pdf)
                 var frame = clip.bounds
-                frame.origin.y += seen.y - desired.y
+                frame.origin.y += seen.y - (centered ? clip.bounds.midY : desired.y)
                 let targetView = self.pdf.convert(rect, from: p)
                 if targetView.minX < self.pdf.bounds.minX || targetView.maxX > self.pdf.bounds.maxX {
                     frame.origin.x += seen.x - desired.x
@@ -1079,6 +1104,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
         liveMarks = notes
         stage.stopSidebarMotion()
         sidebarPosition = nil
+        if preview { preparePreview(keep: keep) }
         trail.silent { pdf.document = d }
         // PDFKit resets its scale limits when a new document is installed.
         pdf.minScaleFactor = 0.1

@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import WebKit
 
 @MainActor func checkLongTeX(_ desk: Desk, _ qa: URL, then done: @escaping () -> Void) {
@@ -14,6 +15,8 @@ import WebKit
     document += "\\end{document}\n"
     try! document.write(to: file, atomically: true, encoding: .utf8)
     guard let doc = desk.open(file), let editor = doc.editor else { exit(5) }
+    // The fixture has a stable path, so a previous run can restore its view preferences.
+    if !editor.linked { editor.toggleLink() }
     editor.compiler = .pdf
     editor.build()
     @MainActor func checkReady(_ attempts: Int) {
@@ -23,11 +26,90 @@ import WebKit
         }
         test(editor.reader?.current?.pageCount == 120 && editor.exportReady, "120-page pdfLaTeX project")
         checkContinuousScroll(editor, long: true) {
-            desk.close(doc)
-            done()
+            checkTeXRefresh(editor) {
+                desk.close(doc)
+                Task { @MainActor in
+                    do { try await checkTeXCenters(desk, qa) }
+                    catch { test(false, "TeX center checks \(error)") }
+                    done()
+                }
+            }
         }
     }
     checkReady(100)
+}
+
+// Edit the visible chapter through CodeMirror, including the debounce and
+// SyncTeX handoff. Restore the original wording with a second live build.
+@MainActor private func checkTeXRefresh(_ editor: Editor, then done: @escaping () -> Void) {
+    guard let reader = editor.reader else { return done() }
+    let original = editor.text
+    let page = reader.number
+    let range = (original as NSString).range(of: "Paragraph 10 on page \(page + 1).")
+    guard range.location != NSNotFound else {
+        test(false, "live preview fixture")
+        return done()
+    }
+    editor.live = true
+    func edit(_ word: String, then next: @escaping () -> Void) {
+        let old = reader.pdf
+        var position = ReadingPosition(reader)
+        let scale = old.scaleFactor
+        let mode = old.displayMode
+        editor.web.evaluateJavaScript(
+            "clio.replaceRangeText(\(range.location),\(range.location + 9),'\(word)')")
+        func poll(_ remaining: Int) {
+            if reader.pdf === old && remaining > 0 {
+                if editor.linked { position = ReadingPosition(reader) }
+                later(0.01) { poll(remaining - 1) }
+                return
+            }
+            let canvas = reader.pdf
+            let stack = reader.scrollHost.subviews.compactMap { $0 as? PageCanvas }
+            test(stack.count == 2 && stack.first === canvas && stack.last === old && old.host == nil
+                && old.hitTest(CGPoint(x: 50, y: 50)) == nil && canvas.host === reader,
+                "TeX preview keeps the old paper above the incoming tiles without intercepting input")
+            test(editor.exportReady && reader.current?.page(at: page)?.string?.contains("\(word) 10") == true,
+                "TeX preview receives the new text after an automatic rebuild")
+            let started = CACurrentMediaTime()
+            func settled(_ attempts: Int) {
+                if old.superview != nil && attempts > 0 {
+                    later(0.02) { settled(attempts - 1) }
+                    return
+                }
+                trace("TeX preview handoff \(Int((CACurrentMediaTime() - started) * 1000)) ms")
+                test(old.superview == nil && old.document == nil && canvas.superview === reader.scrollHost
+                    && canvas === reader.pdf, "TeX preview retires the old PDF after visible tiles draw")
+                test(abs(scale - canvas.scaleFactor) < 0.001 && mode == canvas.displayMode && !editor.previewHasFocus,
+                    "TeX preview preserves zoom, layout and source focus")
+                test(ReadingPosition(reader).map { position?.near($0) == true } == true,
+                    editor.linked ? "linked TeX preview stays put across a live rebuild"
+                        : "unlinked TeX preview preserves a cross-page reading position")
+                next()
+            }
+            settled(60)
+        }
+        poll(1000)
+    }
+    edit("Rewritten") {
+        editor.toggleLink()
+        reader.zoom(1.18, absolute: true)
+        if let sheet = reader.visiblePage {
+            reader.scrollTo(page: sheet, rect: CGRect(x: 260, y: 1, width: 12, height: 4),
+                flash: false, recordTrail: false)
+        }
+        later(0.25) {
+            test(reader.pdf.visiblePages.count >= 2, "TeX preview straddles a page break")
+            edit("Paragraph") {
+                editor.live = false
+                editor.toggleLink()
+                reader.fit("reading")
+                test(editor.text == original, "live source edits round trip through WebKit")
+                editor.text = original
+                done()
+            }
+        }
+    }
 }
 
 @MainActor func checkContinuousScroll(_ editor: Editor, long: Bool = false, then done: @escaping () -> Void) {
