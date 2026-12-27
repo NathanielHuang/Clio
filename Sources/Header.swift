@@ -412,7 +412,17 @@ final class PaneBar: NSView {
     private var pages: [NSView] = []
     private var files: [FileTab] = []
     private var trigger: Tool?, allFiles: Tool?
+    private var strip: SingleAxisScrollView?
+    private var tabWidth: CGFloat = 0
+    private let fade = CAGradientLayer()
     func insertion(at x: CGFloat, in group: TabGroup) -> (Int, CGFloat) {
+        if let strip, tabWidth > 0 {
+            let left = strip.frame.minX, right = strip.frame.maxX
+            let offset = strip.contentView.bounds.minX
+            let slot = Int(((min(right, max(left, x)) - left + offset) / tabWidth).rounded())
+            let index = min(group.documents.count, max(0, slot))
+            return (index, min(right, max(left, left + CGFloat(index) * tabWidth - offset)))
+        }
         for tab in files where x < tab.frame.midX {
             if let i = group.documents.firstIndex(where: { $0 === tab.doc }) { return (i, tab.frame.minX) }
         }
@@ -428,7 +438,7 @@ final class PaneBar: NSView {
     // outside edges meet the same neutral that surrounds an unsplit document.
     func drawTint(in rect: CGRect) {
         guard let color = bandTone, rect.width > 0 else { return }
-        let titleEdge = files.first { $0.doc === doc }?.frame.maxX ?? rect.width * 0.32
+        let titleEdge = files.first { $0.doc === doc }.map { convert($0.bounds, from: $0).maxX } ?? rect.width * 0.32
         let x = max(0.23, min(0.64, (titleEdge + 5) / rect.width))
         // A single wash on light paper. No vertical shading or specular edge.
         let paper = adaptiveInk(0xfafaf9, 0x29292a)
@@ -469,6 +479,12 @@ final class PaneBar: NSView {
         needsLayout = true
     }
     private func reset() {
+        if let strip {
+            NotificationCenter.default.removeObserver(
+                self, name: NSView.boundsDidChangeNotification, object: strip.contentView)
+            strip.layer?.mask = nil
+            self.strip = nil
+        }
         // A background build may refresh the header while a percentage or page jump is active.
         let scale = doc?.zoomButton
         let page = doc?.visiblePDF?.pageButton
@@ -749,7 +765,7 @@ final class PaneBar: NSView {
             total += w + (isRule ? 16 : 6)
         }
         let group = d.group(of: doc)
-        var shown = group?.documents ?? [doc]
+        let shown = group?.documents ?? [doc]
         let space = room - total - 14
         if !isPane || space > 134 {
             let plus = more("plus", "在此栏打开或新建") { [weak d, weak doc] in
@@ -772,9 +788,13 @@ final class PaneBar: NSView {
         }
         let limit = max(1, Int((space - (trigger == nil ? 0 : 30)) / (isPane ? 112 : 129)))
         if shown.count > limit {
-            let index = shown.firstIndex(where: { $0 === doc }) ?? 0
-            let start = min(max(0, index - limit + 1), shown.count - limit)
-            shown = Array(shown[start..<(start + limit)])
+            let scroll = SingleAxisScrollView(horizontal: true)
+            scroll.wantsLayer = true
+            scroll.documentView = NSView()
+            scroll.horizontalLineScroll = 36
+            scroll.setAccessibilityLabel("本栏标签")
+            addSubview(scroll)
+            strip = scroll
             if !isPane || space >= 120 {
                 let list = Tool("chevron.down", "", "本栏的所有文档") {}
                 list.handler = { [weak list, weak d, weak doc] in
@@ -783,11 +803,14 @@ final class PaneBar: NSView {
                 allFiles = list
                 addSubview(list)
             }
-        }
-        for t in shown {
-            let tab = FileTab(desk: d, doc: t, pane: isPane && shown.count == 1 && allFiles == nil)
-            addSubview(tab)
-            files.append(tab)
+        } else {
+            group?.tabOffset = 0
+            group?.revealSelectedTab = true
+            for t in shown {
+                let tab = FileTab(desk: d, doc: t, pane: isPane && shown.count == 1)
+                addSubview(tab)
+                files.append(tab)
+            }
         }
         for v in [
             doc.visiblePDF?.pageButton, doc.zoomButton, doc.zoomButton?.minusButton,
@@ -796,6 +819,67 @@ final class PaneBar: NSView {
             v.removeFromSuperview()
         }
     }
+
+    func revealSelection() {
+        guard let group = desk?.group(of: doc) else { return }
+        group.revealSelectedTab = true
+        if let strip { positionTabs(strip, group) }
+    }
+
+    private func positionTabs(_ strip: SingleAxisScrollView, _ group: TabGroup) {
+        let clip = strip.contentView
+        var rect = clip.bounds
+        rect.origin.x = group.tabOffset
+        if group.revealSelectedTab, let index = group.documents.firstIndex(where: { $0 === group.selected }) {
+            let start = CGFloat(index) * tabWidth
+            rect.origin.x = min(start, max(rect.minX, start + tabWidth - rect.width))
+        }
+        let origin = clip.constrainBoundsRect(rect).origin
+        group.tabOffset = origin.x
+        clip.scroll(to: origin)
+        strip.reflectScrolledClipView(clip)
+        updateVisibleTabs()
+    }
+
+    @objc private func scrolledTabs(_ note: Notification) {
+        guard let clip = note.object as? NSClipView, let group = desk?.group(of: doc),
+            group.tabOffset != clip.bounds.minX else { return }
+        group.revealSelectedTab = false
+        group.tabOffset = clip.bounds.minX
+        updateVisibleTabs()
+    }
+
+    // Only visible tabs need buttons, tracking areas and context menus.
+    private func updateVisibleTabs() {
+        guard let strip, let host = strip.documentView, let desk, let group = desk.group(of: doc),
+            tabWidth > 0 else { return }
+        let visible = strip.contentView.bounds
+        let start = max(0, Int(floor(visible.minX / tabWidth)))
+        let end = min(group.documents.count, Int(ceil(visible.maxX / tabWidth)))
+        var next = [FileTab]()
+        for i in start..<max(start, end) {
+            let item = group.documents[i]
+            let tab = files.first { $0.doc === item } ?? FileTab(desk: desk, doc: item, pane: isPane && allFiles == nil)
+            if tab.superview !== host { host.addSubview(tab) }
+            tab.frame = CGRect(x: CGFloat(i) * tabWidth, y: 0, width: tabWidth - 2, height: 30)
+            next.append(tab)
+        }
+        for old in files where !next.contains(where: { $0 === old }) { old.removeFromSuperview() }
+        files = next
+        let solid = NSColor.black.cgColor, clear = NSColor.clear.cgColor
+        let amount = min(0.16, 10 / max(1, visible.width))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fade.frame = strip.bounds
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
+        fade.locations = [0, NSNumber(value: Double(amount)), NSNumber(value: Double(1 - amount)), 1]
+        fade.colors = [visible.minX > 0 ? clear : solid, solid, solid, visible.maxX < host.frame.width ? clear : solid]
+        if strip.layer?.mask !== fade { strip.layer?.mask = fade }
+        CATransaction.commit()
+        if isPane { superview?.needsDisplay = true }
+    }
+
     override func layout() {
         super.layout()
         guard let doc, bounds.width > 0 else { return }
@@ -833,21 +917,38 @@ final class PaneBar: NSView {
             edge -= leftMargin
         }
         let room = edge - x - 5 - (trigger == nil ? 0 : 30) - (allFiles == nil ? 0 : 30)
-        let equal = floor(room / CGFloat(max(files.count, 1)))
-        for tab in files {
-            let name = (tab.title as NSString).size(withAttributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium)
-            ]).width
-            let ideal = isPane ? min(270, max(96, name + 82)) : min(210, max(109, name + 65))
-            let w = max(46, min(equal, ideal))
-            tab.frame = NSRect(x: x, y: floor(mid - 15), width: w - 2, height: 30)
-            x += w
+        if let strip, let group = desk?.group(of: doc) {
+            let width = max(46, floor(room))
+            let fresh = strip.frame.width == 0
+            if fresh || strip.frame.width != width {
+                strip.frame = CGRect(x: x, y: floor(mid - 15), width: width, height: 30)
+                tabWidth = min(width, isPane ? 136 : 156)
+                strip.documentView?.frame.size = CGSize(width: CGFloat(group.documents.count) * tabWidth, height: 30)
+                strip.layoutSubtreeIfNeeded()
+                positionTabs(strip, group)
+                if fresh {
+                    strip.contentView.postsBoundsChangedNotifications = true
+                    NotificationCenter.default.addObserver(self, selector: #selector(scrolledTabs(_:)),
+                        name: NSView.boundsDidChangeNotification, object: strip.contentView)
+                }
+            }
+            x += width
+        } else {
+            let equal = floor(room / CGFloat(max(files.count, 1)))
+            for tab in files {
+                let name = (tab.title as NSString).size(withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 12.5, weight: .medium)
+                ]).width
+                let ideal = isPane ? min(270, max(96, name + 82)) : min(210, max(109, name + 65))
+                let w = max(46, min(equal, ideal))
+                tab.frame = NSRect(x: x, y: floor(mid - 15), width: w - 2, height: 30)
+                x += w
+            }
         }
         for btn in [allFiles, trigger].compactMap({ $0 }) {
             btn.frame = NSRect(x: x, y: floor(mid - 14), width: 28, height: 28)
             x += 29
         }
-        _ = doc
     }
 
     private func engineChoices(_ e: Editor, _ d: Document) -> [(String, () -> Void)] {

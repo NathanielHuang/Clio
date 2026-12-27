@@ -230,7 +230,7 @@ final class PinBoard: NSView {
     private func placeBoard() {
         if let reader { reader.stage.place() } else { markdown?.place() }
     }
-    private let scroll = NSScrollView(), list = PinList()
+    private let scroll = SingleAxisScrollView(horizontal: false), list = PinList()
     private let indicator = Surface(quietInk.withAlphaComponent(0.34), 1.5)
     private let scrollMask = CAGradientLayer()
     @objc private func updateScrollIndicator() {
@@ -327,14 +327,11 @@ final class PinBoard: NSView {
         fold.handler = { [weak self] in self?.toggle() }
 
         scroll.documentView = list
-        scroll.hasVerticalScroller = false
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateScrollIndicator),
             name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         addSubview(indicator)
-        scroll.drawsBackground = false
-        scroll.automaticallyAdjustsContentInsets = false
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 10
         scroll.layer?.masksToBounds = true

@@ -19,7 +19,10 @@ enum SplitSide: CaseIterable {
 
 final class TabGroup {
     var documents: [Document]
-    var selected: Document
+    var selected: Document { didSet { revealSelectedTab = true } }
+    // A toolbar refresh or a pane swap must not undo a user's scroll.
+    var tabOffset: CGFloat = 0
+    var revealSelectedTab = true
     var frame = CGRect.zero
     init(_ doc: Document) {
         documents = [doc]

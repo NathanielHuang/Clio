@@ -495,6 +495,7 @@ final class Desk: NSObject, NSWindowDelegate {
         if let g = group(of: doc) {
             if g.selected === doc && !showingHome {
                 focus(doc)
+                header.bar(for: doc)?.revealSelection()
                 focusContent()
                 return
             }

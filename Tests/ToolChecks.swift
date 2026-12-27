@@ -9,6 +9,14 @@ import WebKit
     try? rep.representation(using: .png, properties: [:])?.write(to: qa.appendingPathComponent(name + ".png"))
 }
 
+@MainActor func wheel(_ view: NSView, x: Int32 = 0, y: Int32 = 0, units: CGScrollEventUnit = .pixel) {
+    guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 2,
+        wheel1: y, wheel2: x, wheel3: 0) else { return test(false, "create wheel event") }
+    cg.flags = []
+    guard let event = NSEvent(cgEvent: cg) else { return test(false, "translate wheel event") }
+    view.scrollWheel(with: event)
+}
+
 @MainActor private func checkHeader(_ desk: Desk, _ qa: URL, _ r: Reader, _ name: String) {
     desk.root.layoutSubtreeIfNeeded()
     guard let button = desk.window.standardWindowButton(.closeButton),
@@ -106,16 +114,16 @@ import WebKit
                 && !newest.jump.frame.intersects(newest.expand.frame),
             "compact shelf leaves one complete, operable card in view")
         capture(board, name + "-compact", qa)
-        if let wheel = CGEvent(
-            scrollWheelEvent2Source: nil, units: .pixel,
-            wheelCount: 1, wheel1: -42, wheel2: 0, wheel3: 0),
-            let event = NSEvent(cgEvent: wheel)
-        {
-            scroll.scrollWheel(with: event)
-            test(scroll.contentView.bounds.minY > 0, "compact shelf can scroll to later selections")
-            scroll.contentView.scroll(to: .zero)
-        }
-    }
+        let next = board.cards[1]
+        wheel(scroll, y: -42)
+        test(scroll.contentView.bounds.minY > 0 && next.visibleRect.height > 0,
+            "compact shelf can scroll to later selections")
+        wheel(next.paper, y: -120)
+        test(next.visibleRect == next.bounds, "scrolling over a card reaches the last complete selection")
+        wheel(next.paper, y: 120)
+        test(scroll.contentView.bounds.minY == 0 && newest.visibleRect == newest.bounds,
+            "scrolling back stops at the newest selection")
+    } else { test(false, "compact shelf has a scroll view") }
     board.resizeWidth(to: 320)
     let wideRect = newest.convert(newest.bounds, to: board)
     let wideLeft = wideRect.minX

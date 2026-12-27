@@ -53,6 +53,39 @@ class Surface: NSView {
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
     }
 }
+
+/// The pin shelf and tab strip have no system scrollbars. Apply each wheel
+/// or momentum delta to their own clip, even just after resizing the viewport.
+final class SingleAxisScrollView: NSScrollView {
+    private let horizontal: Bool
+    init(horizontal: Bool) {
+        self.horizontal = horizontal
+        super.init(frame: .zero)
+        drawsBackground = false
+        automaticallyAdjustsContentInsets = false
+        hasHorizontalScroller = false
+        hasVerticalScroller = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func scrollWheel(with event: NSEvent) {
+        let clip = contentView
+        var target = clip.bounds
+        if horizontal {
+            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+            let delta = abs(dx) >= abs(dy) ? dx : dy
+            target.origin.x -= delta * (event.hasPreciseScrollingDeltas ? 1 : horizontalLineScroll)
+        } else {
+            // The shelf's document is flipped.
+            target.origin.y -= event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : verticalLineScroll)
+        }
+        let origin = clip.constrainBoundsRect(target).origin
+        guard origin != clip.bounds.origin else { return }
+        clip.scroll(to: origin)
+        reflectScrolledClipView(clip)
+    }
+}
+
 extension NSView {
     func fill(_ child: NSView, _ p: CGFloat = 0) {
         addSubview(child)

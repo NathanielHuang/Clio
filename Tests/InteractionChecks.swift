@@ -142,6 +142,83 @@ import PDFKit
     test(
         d.groups.count == 2 && d.left === doc && d.right === other,
         "closing background pane tabs leaves original pair intact")
+    checkTabScrolling(d, b, qa)
+}
+
+@MainActor func checkTabScrolling(_ desk: Desk, _ group: TabGroup, _ qa: URL) {
+    let selected = group.selected, focus = desk.active
+    let first = group.documents[0]
+    let name = desk.right == nil ? "Single-tab" : "Split-tab"
+    var extras = [Document]()
+    defer {
+        for item in extras { desk.removeClosedDocument(item) }
+        group.selected = selected
+        desk.active = focus
+        desk.layout()
+    }
+    do {
+        try ProjectArchive.temporary { folder in
+            let bytes = NSImage(size: CGSize(width: 20, height: 20), flipped: false) { rect in
+                teal.setFill()
+                rect.fill()
+                return true
+            }.tiffRepresentation!
+            for i in 1...12 {
+                let file = folder.appendingPathComponent("插图-\(i).tiff")
+                try bytes.write(to: file)
+                let item = try Document(desk, file)
+                extras.append(item)
+                desk.insertTab(item, in: group)
+            }
+            desk.layout()
+            guard let bar = desk.header.bar(for: group.selected) else { return test(false, "overflowing header") }
+            @MainActor func strip() -> NSScrollView? {
+                desk.root.layoutSubtreeIfNeeded()
+                return bar.subviews.compactMap { $0 as? NSScrollView }.first
+            }
+            @MainActor func button(_ item: Document) -> TabButton? {
+                strip()?.documentView?.subviews.flatMap(\.subviews).compactMap { $0 as? TabButton }
+                    .first { $0.document === item }
+            }
+            guard let last = extras.last, let tab = button(last), let scroll = strip() else {
+                return test(false, "overflowing tabs expose the newest document")
+            }
+            let start = scroll.contentView.bounds.minX
+            let point = tab.convert(CGPoint(x: 16, y: 15), to: desk.root)
+            let left = desk.left
+            capture(desk.header, name + "-last", qa)
+            test(start > 0 && scroll.documentVisibleRect.contains(tab.superview!.frame) && desk.root.hitTest(point) === tab,
+                "last tab is fully visible and clickable on open")
+            wheel(tab, x: 50, y: 1)
+            let offset = scroll.contentView.bounds.minX
+            test(abs(start - offset - 50) < 1 && desk.active === last && desk.left === left,
+                "horizontal trackpad motion over the tab scrolls only its own group")
+            desk.toolbar()
+            guard let refreshed = strip() else { return test(false, "tab strip after toolbar refresh") }
+            test(abs(refreshed.contentView.bounds.minX - offset) < 1,
+                "toolbar refresh preserves the user's tab scroll position")
+            capture(desk.header, name + "-scroll", qa)
+            guard let edge = button(last)?.convert(CGPoint(x: 1, y: 10), to: desk.root) else {
+                return test(false, "last tab visible after short scroll")
+            }
+            let drop = desk.dropTarget(at: edge, moving: first)
+            test(drop?.index == group.documents.count - 1 && drop?.group === group,
+                "tab insertion uses scrolled document coordinates")
+            wheel(refreshed, y: 100, units: .line)
+            test(refreshed.contentView.bounds.minX == 0 && button(first) != nil && desk.active === last,
+                "ordinary mouse wheel can reveal the first tab without activating it")
+            desk.activate(last)
+            let visible = button(last)?.superview?.frame ?? .null
+            test(refreshed.documentVisibleRect.contains(visible) && group.tabOffset > 0,
+                "reselecting the current document reveals its tab")
+            desk.activate(first)
+            test(button(first) != nil && group.tabOffset == 0,
+                "switching to a hidden tab brings it into view")
+            if let scroll = strip() { wheel(scroll, x: -6000) }
+            button(last)?.performClick(nil)
+            test(group.selected === last && desk.active === last, "a tab revealed by scrolling can be activated")
+        }
+    } catch { test(false, "tab scroll fixture \(error)") }
 }
 @MainActor func checkCropAndPages(_ r: Reader, _ qa: URL) {
     guard let p = r.current?.page(at: 1), let desk = r.owner?.desk else {

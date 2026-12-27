@@ -84,6 +84,7 @@ import PDFKit
         if let extra, extra !== doc { desk.close(extra) }
         r.closeClippings()
         test(r.panels.isEmpty, "floating windows release on close")
+        if let group = desk.group(of: doc) { checkTabScrolling(desk, group, qa) }
         let before = desk.tabs.count
         desk.splitWith(doc)
         test(
