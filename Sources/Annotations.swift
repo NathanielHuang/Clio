@@ -257,8 +257,10 @@ private final class NoteEditorTextView: NSTextView {
     }
 }
 
-final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
-    private let mark: PDFAnnotation
+final class AnnotationEditor: Surface, NSTextViewDelegate {
+    let handle = CardDragHandle()
+    private let textUndo = UndoManager()
+    private var dragStart = CGPoint.zero
     private let isMarkup: Bool
     private var swatches = [ColorSwatchButton]()
     private var styleButtons = [(PDFAnnotationSubtype, Tool)]()
@@ -275,7 +277,6 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
     var onClose: (() -> Void)?
 
     init(_ mark: PDFAnnotation) {
-        self.mark = mark
         let rawType = (mark.type ?? "").replacingOccurrences(of: "/", with: "")
         self.isMarkup = AnnotationPalette.isMarkupType(rawType)
         self.currentSubtype =
@@ -288,22 +289,39 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
                     : rawType == "Text" ? .text : .highlight
         self.currentColor = mark.color
         self.lastSentContents = mark.contents ?? ""
-        super.init(nibName: nil, bundle: nil)
+        super.init(adaptiveInk(0xfafaf9, 0x2c2c2f), 12)
 
-        let width: CGFloat = isMarkup ? 286 : 244
+        let width: CGFloat = isMarkup ? 296 : 244
         let height: CGFloat = 132
-        let root = Surface(adaptiveInk(0xfafaf9, 0x2c2c2f))
-        root.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        frame = NSRect(x: 0, y: 0, width: width, height: height)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowRadius = 12
+        layer?.shadowOpacity = 0.18
+        layer?.shadowOffset = CGSize(width: 0, height: -3)
+        handle.frame = CGRect(x: 0, y: height - 40, width: width, height: 40)
+        handle.toolTip = "拖动批注小窗"
+        handle.onBeginDrag = { [weak self] in
+            guard let self else { return }
+            self.dragStart = self.frame.origin
+        }
+        handle.onDrag = { [weak self] dx, dy in
+            guard let self else { return }
+            self.move(to: CGPoint(x: self.dragStart.x + dx, y: self.dragStart.y + dy))
+            (self.superview as? Reader)?.annotationOrigin = self.frame.origin
+        }
+        addSubview(handle)
 
         let selectedIdx = AnnotationPalette.closestIndex(for: currentColor)
-        var x: CGFloat = 10
+        var x: CGFloat = 29
         for i in AnnotationPalette.swatches.indices {
             let btn = ColorSwatchButton(index: i) { [weak self] idx in
                 self?.chooseSwatch(idx)
             }
             btn.chosen = i == selectedIdx
             btn.frame = NSRect(x: x, y: height - 31, width: 22, height: 22)
-            root.addSubview(btn)
+            addSubview(btn)
             swatches.append(btn)
             x += 23
         }
@@ -311,7 +329,7 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
         if isMarkup {
             let rule = Surface(dividerTone)
             rule.frame = NSRect(x: x + 3, y: height - 28, width: 1, height: 16)
-            root.addSubview(rule)
+            addSubview(rule)
             x += 9
             let modes: [(PDFAnnotationSubtype, String, String)] = [
                 (.highlight, "highlighter", "高亮"),
@@ -324,7 +342,7 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
                 }
                 tool.image = systemIcon(symbol, 12.5)
                 tool.frame = NSRect(x: x, y: height - 33, width: 26, height: 26)
-                root.addSubview(tool)
+                addSubview(tool)
                 styleButtons.append((subtype, tool))
                 x += 27
             }
@@ -338,12 +356,16 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
         }
         trash.image = systemIcon("trash", 12.5)
         trash.tint = adaptiveInk(0xa34338, 0xe89b91)
-        trash.frame = NSRect(x: width - 35, y: height - 33, width: 26, height: 26)
-        root.addSubview(trash)
+        trash.frame = NSRect(x: width - 59, y: height - 33, width: 26, height: 26)
+        addSubview(trash)
+        let close = CloseButton("完成批注")
+        close.frame = CGRect(x: width - 31, y: height - 31, width: 22, height: 22)
+        close.handler = { [weak self] in self?.onClose?() }
+        addSubview(close)
 
         let line = Surface(dividerTone)
         line.frame = NSRect(x: 10, y: height - 40, width: width - 20, height: 1)
-        root.addSubview(line)
+        addSubview(line)
 
         let fieldHost = Surface(adaptiveInk(0xffffff, 0x222225), 7)
         fieldHost.wantsLayer = true
@@ -384,13 +406,60 @@ final class AnnotationEditorPopover: NSViewController, NSTextViewDelegate {
         }
         scroll.documentView = noteView
         fieldHost.addSubview(scroll)
-        root.addSubview(fieldHost)
-        self.view = root
+        addSubview(fieldHost)
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        NSColor.labelColor.withAlphaComponent(0.13).setStroke()
+        edge.stroke()
+        quietInk.withAlphaComponent(0.55).setFill()
+        for x in [13, 18] {
+            for y in [14, 19, 24] {
+                NSBezierPath(ovalIn: CGRect(x: CGFloat(x), y: bounds.maxY - CGFloat(y) - 2, width: 2, height: 2)).fill()
+            }
+        }
+    }
+
+    // Keep the note's editing history separate from the PDF's revisions.
+    func undoManager(for view: NSTextView) -> UndoManager? { textUndo }
+
+    private func move(to point: CGPoint) {
+        guard let host = superview else { return }
+        let area = host.bounds.insetBy(dx: 6, dy: 6)
+        let next = WindowLayout.fitted(CGRect(origin: point, size: frame.size), in: area).origin
+        if next != frame.origin { setFrameOrigin(next) }
+    }
+    func constrainPosition() { move(to: frame.origin) }
+
+    func place(in reader: Reader, near anchor: CGRect, paper: CGRect) {
+        let area = reader.convert(reader.pdf.bounds, from: reader.pdf).insetBy(dx: 6, dy: 6)
+        let pins = reader.pins.isHidden ? CGRect.null : reader.convert(reader.pins.bounds, from: reader.pins)
+        let w = bounds.width, h = bounds.height
+        let x = anchor.midX - w / 2, y = anchor.midY - h / 2
+        let below = anchor.minY - h - 12, above = anchor.maxY + 12
+        var options = [CGRect]()
+        func candidate(_ x: CGFloat, _ y: CGFloat) {
+            options.append(WindowLayout.fitted(CGRect(x: x.rounded(), y: y.rounded(), width: w, height: h), in: area))
+        }
+        if let last = reader.annotationOrigin { candidate(last.x, last.y) }
+        // Prefer unused page margins. Otherwise leave the annotated line
+        // readable, especially for a note on the right edge of the sheet.
+        if area.maxX - paper.maxX >= w + 10 { candidate(paper.maxX + 10, y) }
+        if paper.minX - area.minX >= w + 10 { candidate(paper.minX - w - 10, y) }
+        candidate(x, below)
+        candidate(x, above)
+        candidate(anchor.minX - w - 12, y)
+        candidate(anchor.maxX + 12, y)
+        let target = options.first { !$0.intersects(anchor) && !$0.intersects(pins) }
+            ?? options.first { !$0.intersects(anchor) } ?? options[0]
+        move(to: target.origin)
+    }
+
     func focusNote() {
-        view.window?.makeFirstResponder(noteView)
+        window?.makeFirstResponder(noteView)
         let end = (noteView.string as NSString).length
         noteView.setSelectedRange(NSRange(location: end, length: 0))
     }

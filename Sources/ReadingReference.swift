@@ -374,7 +374,7 @@ extension Reader {
     }
 
     func showReference(_ ref: ReadingReference, target: PDFPage) {
-        guard !cropMode, floatBar.isHidden, !annotationPopover.isShown, !stage.railFloats, !editing,
+        guard !cropMode, floatBar.isHidden, annotationEditor == nil, !stage.railFloats, !editing,
             findBar.isHidden, pdf.bounds.intersects(hitBox)
         else { return }
         let n = index(target)

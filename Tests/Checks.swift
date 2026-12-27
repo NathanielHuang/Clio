@@ -71,7 +71,7 @@ func test(_ ok: Bool, _ name: String) {
         later(0.5) {
             guard let r = desk.active?.reader else { exit(6) }
             r.fit("reading")
-            if let doc = desk.active { checkStickyNote(doc, r) }
+            if let doc = desk.active { checkStickyNote(doc, r, qa) }
             r.go(1)
             r.toggleEditing()
             editGestureChecks(r, qa: qa)
@@ -499,7 +499,7 @@ func test(_ ok: Bool, _ name: String) {
     }
 
 }
-@MainActor private func checkStickyNote(_ doc: Document, _ r: Reader) {
+@MainActor private func checkStickyNote(_ doc: Document, _ r: Reader, _ qa: URL) {
     guard let selection = r.current?.findString("圆柱", withOptions: []).first else {
         return test(false, "note selection fixture")
     }
@@ -509,31 +509,58 @@ func test(_ ok: Bool, _ name: String) {
     let addedNote = selection.pages.first?.annotations.last(where: {
         ($0.type ?? "").replacingOccurrences(of: "/", with: "") == "Text"
     })
-    test(addedNote is ClioNoteAnnotation && r.annotationPopover.isShown && r.current === before,
-        "sticky note uses minimal margin badge and opens popover without flash")
-    checkNoteRecovery(doc, r, addedNote)
-    r.annotationPopover.close()
+    test(addedNote is ClioNoteAnnotation && r.annotationEditor != nil && r.current === before,
+        "sticky note uses minimal margin badge and opens the editor without replacing the PDF")
+    checkNoteRecovery(doc, r, addedNote, qa)
+    r.closeAnnotation()
     r.undo()
 }
 
-@MainActor private func checkNoteRecovery(_ doc: Document, _ r: Reader, _ note: PDFAnnotation?) {
+@MainActor private func checkNoteRecovery(_ doc: Document, _ r: Reader, _ note: PDFAnnotation?, _ qa: URL) {
     func field(_ v: NSView) -> NSTextView? {
         if let text = v as? NSTextView { return text }
         for child in v.subviews { if let found = field(child) { return found } }
         return nil
     }
-    guard let panel = r.annotationPopover.contentViewController, let input = field(panel.view),
+    guard let window = r.window, let panel = r.annotationEditor, let input = field(panel),
         let note, let page = note.page else { return test(false, "annotation recovery fixture") }
     let original = input.string, history = r.history.count
     input.string = "尚未确认的批注 🌙"
     input.didChangeText()
+    capture(r, "Annotation-placement", qa)
+    r.scrolled()
+    test(r.annotationEditor === panel && panel.hasPendingChanges && history == r.history.count,
+        "PDF viewport layout keeps a visible annotation draft open")
+    let badge = note.bounds, initial = panel.frame
+    let anchor = r.convert(r.pdf.convert(badge, from: page), from: r.pdf)
+    let handle = panel.handle
+    let start = handle.convert(CGPoint(x: 15, y: 20), to: nil)
+    test(r.bounds.contains(initial) && !initial.intersects(anchor) && window.contentView?.hitTest(start) === handle,
+        "annotation card opens clear of the badge with a reachable grip")
+    func mouse(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    handle.mouseDown(with: mouse(.leftMouseDown, start))
+    handle.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: -10000, y: -10000)))
+    test(r.bounds.contains(panel.frame) && panel.frame.minX <= 6 && panel.frame.minY <= 6,
+        "dragging beyond the window keeps the annotation card in its own pane")
+    let target = CGPoint(x: anchor.midX > r.bounds.midX ? 20 : r.bounds.maxX - initial.width - 20,
+        y: anchor.midY > r.bounds.midY ? 20 : r.bounds.maxY - initial.height - 20)
+    let end = CGPoint(x: start.x + target.x - initial.minX, y: start.y + target.y - initial.minY)
+    handle.mouseDragged(with: mouse(.leftMouseDragged, end))
+    handle.mouseUp(with: mouse(.leftMouseUp, end))
+    test(panel.frame.origin == target && note.bounds == badge && window.firstResponder === input
+        && panel.pendingText == input.string && !input.string.isEmpty && history == r.history.count,
+        "dragging the annotation card preserves the note, draft, keyboard focus and PDF history")
+    capture(panel, "Annotation-card", qa)
     doc.checkpoint()
     Draft.queue.sync {}
     do {
         let draft = try PropertyListDecoder().decode(Draft.self, from: Data(contentsOf: doc.draftURL))
         let recovered = try PDFDocument(data: draft.restoredContent())
         let restored = recovered?.page(at: r.index(page))?.annotations.contains { $0.contents == input.string }
-        test(restored == true && (note.contents ?? "") == original && history == r.history.count && r.annotationPopover.isShown,
+        test(restored == true && (note.contents ?? "") == original && history == r.history.count && r.annotationEditor != nil,
             "an open annotation survives recovery without committing or modifying live history")
         if let pending = draft.annotation, let copy = PDFDocument(data: draft.content),
             let p = copy.page(at: pending.page) {
@@ -549,8 +576,21 @@ func test(_ ok: Bool, _ name: String) {
                 "ambiguous coincident notes retain the draft instead of guessing a target")
         }
     } catch { test(false, "annotation recovery \(error)") }
-    input.string = original
-    input.didChangeText()
+    panel.subviews.compactMap { $0 as? CloseButton }.first?.performClick(nil)
+    let saved = PDFDocument(data: r.bytes)?.page(at: r.index(page))?.annotations.contains { $0.contents == input.string }
+    test(saved == true && r.annotationEditor == nil && history + 1 == r.history.count,
+        "closing a moved note commits its text once to the PDF")
+    r.editAnnotation(note, on: page)
+    test(r.annotationEditor?.frame.origin == target && r.annotationEditor.flatMap(field)?.string == input.string,
+        "reopening a note remembers the chosen position and committed text")
+    r.closeAnnotation()
+    r.annotationOrigin = CGPoint(x: anchor.midX - initial.width / 2, y: anchor.midY - initial.height / 2)
+    r.editAnnotation(note, on: page)
+    test(r.annotationEditor?.frame.intersects(anchor) == false,
+        "a remembered position never takes priority over the active note")
+    r.closeAnnotation()
+    r.annotationOrigin = nil
+    if r.history.count > history { r.undo() }
 }
 
 @MainActor func pdfChecks(_ d: Desk, _ qa: URL) {
@@ -670,6 +710,15 @@ func test(_ ok: Bool, _ name: String) {
         if let mark = (0..<3).compactMap({
             r.current?.page(at: $0)?.annotations.first(where: { $0.type == "Highlight" })
         }).first, let pMark = mark.page {
+            r.editAnnotation(mark, on: pMark)
+            if let card = r.annotationEditor {
+                capture(card, "Annotation-markup", qa)
+                let tools = card.subviews.compactMap { $0 as? NSButton }
+                test(tools.count >= 5 && tools.allSatisfy {
+                    card.hitTest(CGPoint(x: card.frame.minX + $0.frame.midX, y: card.frame.minY + $0.frame.midY)) === $0
+                }, "markup controls remain clickable above the annotation drag handle")
+            } else { test(false, "open highlight editor") }
+            r.closeAnnotation()
             r.updateAnnotation(
                 mark, on: pMark, color: AnnotationPalette.swatches[1].fill, subtype: .highlight,
                 contents: "批注说明")
@@ -685,7 +734,7 @@ func test(_ ok: Bool, _ name: String) {
         }
         try? r.bytes.write(to: qa.appendingPathComponent("Mark.pdf"))
         r.undo()
-        checkStickyNote(doc, r)
+        checkStickyNote(doc, r, qa)
         r.toggleBookmark()
         let markedPage = r.number
         r.removeBookmark(at: markedPage)

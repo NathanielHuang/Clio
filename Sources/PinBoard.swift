@@ -28,7 +28,7 @@ private final class PinList: NSView {
     override var isFlipped: Bool { true }
 }
 
-private final class PinHeaderDragView: NSView {
+final class CardDragHandle: NSView {
     var onClick: (() -> Void)?
     var onBeginDrag: (() -> Void)?
     var onDrag: ((CGFloat, CGFloat) -> Void)?
@@ -266,7 +266,7 @@ final class PinBoard: NSView {
     private let count = label("", 11, .medium, irisInk)
     private let pin = NSImageView()
     private let fold = Tool("chevron.up", "", "收起固定选区") {}
-    private let headerDrag = PinHeaderDragView()
+    private let headerDrag = CardDragHandle()
     let rim = SelectionRim(radius: 14, outside: 5)
     private(set) var cards = [PinCard]()
     private(set) var collapsed = false

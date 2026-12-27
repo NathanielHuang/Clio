@@ -13,7 +13,7 @@ extension Reader {
         guard commitInlineIfNeeded() else { return }
         if editing { toggleEditing() }
         if organizer != nil { closeOrganizer() }
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         clearPDFSelection()
         endHover()
         clearFocusHighlight()

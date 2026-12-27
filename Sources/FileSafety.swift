@@ -143,9 +143,7 @@ struct AnnotationRecovery: Codable {
     let page: Int, box: CGRect, type: String, text: String, original: String
 
     init?(_ reader: Reader) {
-        guard reader.annotationPopover.isShown,
-            let editor = reader.annotationPopover.contentViewController as? AnnotationEditorPopover,
-            let contents = editor.pendingText, let mark = reader.editingAnnotation,
+        guard let contents = reader.annotationEditor?.pendingText, let mark = reader.editingAnnotation,
             let owner = mark.page, owner.document === reader.current
         else { return nil }
         page = reader.index(owner)

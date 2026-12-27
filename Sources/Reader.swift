@@ -252,12 +252,12 @@ final class PageCanvas: PDFView {
                     && $0.bounds.insetBy(dx: -4, dy: -4).contains(convert(pos, to: page))
             })
         {
-            if r.annotationPopover.isShown && r.editingAnnotation === note { return }
+            if r.annotationEditor != nil && r.editingAnnotation === note { return }
             r.clearPDFSelection()
             r.editAnnotation(note, on: page)
             return
         }
-        if r.annotationPopover.isShown { r.annotationPopover.close() }
+        r.closeAnnotation()
         if let drag = numberHit(e),
             let initial = selectionIndex.numbers(drag, through: drag.page, at: convert(pos, to: drag.page), in: r)
         {
@@ -582,7 +582,7 @@ final class EditStrip: NSStackView {
     }
 }
 
-final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopoverDelegate {
+final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate {
     let pdf = PageCanvas(), overlay = InkOverlay()
     let scrollHost = NSView(), thumbs = PDFThumbnailView()
     let stage = ReadingStage()
@@ -655,9 +655,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     var identity = UUID(), savedID = UUID()
     var dirty: Bool {
         identity != savedID || (editing && editSession.hasChanges)
-            || (annotationPopover.isShown
-                && (annotationPopover.contentViewController as? AnnotationEditorPopover)?.hasPendingChanges
-                    == true)
+            || annotationEditor?.hasPendingChanges == true
     }
     var engine: PDFObjects?, objects = [PDFObjects.Item]()
     var selected: ObjectSelection?, origin: CGPoint?, rubber: CGRect?, resizing = false
@@ -667,7 +665,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     var hoverLinks = HoverLinks()
     var peek = NSPopover(), peekTask: DispatchWorkItem?, peekLink: PDFAnnotation?
     var lastSelectionPages = [PDFPage]()
-    let annotationPopover = NSPopover()
+    var annotationEditor: AnnotationEditor?
+    var annotationOrigin: CGPoint?
     weak var editingAnnotation: PDFAnnotation?
     var hitBox = CGRect.zero
     var suppression = Date(), findHits = [PDFSelection](), hitIndex = -1
@@ -738,9 +737,6 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         palette.toolTip = "颜色"
         palette.wide(24).high(24)
         configureSelectionTools()
-        annotationPopover.behavior = .transient
-        annotationPopover.animates = false
-        annotationPopover.delegate = self
         let n = NotificationCenter.default
         pdf.postsFrameChangedNotifications = true
         n.addObserver(
@@ -762,13 +758,9 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
     func documentDidEndDocumentFind(_ notification: Notification) {
         findState.documentDidEndDocumentFind(notification)
     }
-    func popoverWillClose(_ notification: Notification) {
-        if let pop = notification.object as? NSPopover, pop === annotationPopover,
-            let vc = pop.contentViewController as? AnnotationEditorPopover
-        {
-            vc.commitContents()
-            editingAnnotation = nil
-        }
+    override func layout() {
+        super.layout()
+        annotationEditor?.constrainPosition()
     }
     func clearPDFSelection() {
         var stale = lastSelectionPages
@@ -836,7 +828,13 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
         if !trail.busy { eraseFrame = nil }
         if editing { clearEditHover() }
         if cropMode { positionCropBar() }
-        if annotationPopover.isShown { annotationPopover.close() }
+        // Bounds changes also fire on relayout. Keep an in-progress note
+        // open until the user scrolls its mark out of the viewport.
+        if let mark = editingAnnotation, let page = mark.page,
+            !pdf.convert(mark.bounds, from: page).intersects(pdf.bounds)
+        {
+            closeAnnotation()
+        }
         overlay.needsDisplay = true
         floatBar.isHidden = true
         endHover()
@@ -1065,7 +1063,7 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
                 self, name: NSView.boundsDidChangeNotification, object: clip)
         }
         suppression = Date().addingTimeInterval(0.65)
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         findState.stop()
         references = LocalReferences()
         if cropMode { beginCrop() }
@@ -1403,8 +1401,8 @@ final class Reader: NSView, NSSearchFieldDelegate, PDFDocumentDelegate, NSPopove
             return
         }
         if editing && editSession.escape() { return }
-        if annotationPopover.isShown {
-            annotationPopover.close()
+        if annotationEditor != nil {
+            closeAnnotation()
             return
         }
         if peek.isShown {

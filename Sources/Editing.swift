@@ -66,7 +66,7 @@ extension Reader {
         }
     }
     func undo(_ redo: Bool = false) {
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         editSession.cancelPolygon()
         if editing { editSession.flushNudge() }
         if editing, let t = editSession.editor {
@@ -182,39 +182,45 @@ extension Reader {
         nav?.reloadNotes()
         if !panels.isEmpty { refreshClippings(on: Set(touched.map { index($0) })) }
     }
+    func closeAnnotation() {
+        guard let editor = annotationEditor else { return }
+        annotationEditor = nil
+        if let field = window?.firstResponder as? NSView, field.isDescendant(of: editor) {
+            window?.makeFirstResponder(pdf)
+        }
+        editor.commitContents()
+        editingAnnotation = nil
+        editor.removeFromSuperview()
+    }
     func editAnnotation(_ mark: PDFAnnotation, on page: PDFPage) {
         guard permission, !editing, !cropMode, window != nil, page.document === current,
             AnnotationPalette.isEditableType(mark.type)
         else { return }
-        if annotationPopover.isShown { annotationPopover.close() }
-        editingAnnotation = mark
-        let editorVC = AnnotationEditorPopover(mark)
-        editorVC.onDraft = { [weak self] in self?.changed?() }
-        editorVC.onUpdate = { [weak self, weak mark, weak page] color, subtype, contents in
-            guard let self, let target = self.editingAnnotation ?? mark, let page else { return }
-            self.updateAnnotation(target, on: page, color: color, subtype: subtype, contents: contents)
-        }
-        editorVC.onDelete = { [weak self, weak mark, weak page] in
-            guard let self, let target = self.editingAnnotation ?? mark, let page else { return }
-            self.deleteAnnotation(target, on: page)
-        }
-        editorVC.onClose = { [weak self] in
-            self?.annotationPopover.close()
-        }
-        annotationPopover.contentViewController = editorVC
-        annotationPopover.contentSize = editorVC.view.frame.size
-        let viewRect = pdf.convert(mark.bounds, from: page)
-        if !viewRect.intersects(pdf.bounds) {
+        closeAnnotation()
+        // PDFKit may still be laying out a newly restored revision.
+        layoutSubtreeIfNeeded()
+        if !pdf.convert(mark.bounds, from: page).intersects(pdf.bounds) {
             scrollTo(page: page, rect: mark.bounds, flash: false, recordTrail: false)
         }
         let anchor = pdf.convert(mark.bounds, from: page).intersection(pdf.bounds)
         guard !anchor.isEmpty else { return }
-        let isNote = (mark.type ?? "").replacingOccurrences(of: "/", with: "") == "Text"
-        let edge: NSRectEdge =
-            isNote && anchor.maxX > pdf.bounds.width * 0.72
-            ? .minX : (anchor.minY > pdf.bounds.height * 0.35 ? .minY : .maxY)
-        annotationPopover.show(relativeTo: anchor, of: pdf, preferredEdge: edge)
-        if isNote { editorVC.focusNote() }
+        editingAnnotation = mark
+        let card = AnnotationEditor(mark)
+        card.onDraft = { [weak self] in self?.changed?() }
+        card.onUpdate = { [weak self, weak page] color, subtype, contents in
+            guard let self, let target = self.editingAnnotation, let page else { return }
+            self.updateAnnotation(target, on: page, color: color, subtype: subtype, contents: contents)
+        }
+        card.onDelete = { [weak self, weak page] in
+            guard let self, let target = self.editingAnnotation, let page else { return }
+            self.deleteAnnotation(target, on: page)
+        }
+        card.onClose = { [weak self] in self?.closeAnnotation() }
+        annotationEditor = card
+        addSubview(card)
+        let paper = pdf.convert(page.bounds(for: pdf.displayBox), from: page)
+        card.place(in: self, near: convert(anchor, from: pdf), paper: convert(paper, from: pdf))
+        if !AnnotationPalette.isMarkupType(mark.type) { card.focusNote() }
     }
     func updateAnnotation(
         _ mark: PDFAnnotation, on page: PDFPage, color: NSColor, subtype: PDFAnnotationSubtype,
@@ -322,7 +328,7 @@ extension Reader {
     }
     func toggleEditing() {
         if organizer != nil { closeOrganizer() }
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         guard commitInlineIfNeeded(), editing || canChange(number, drawingOnly: true) else { return }
         if cropMode { beginCrop() }
         editing.toggle()
@@ -369,7 +375,7 @@ extension Reader {
     }
     @discardableResult
     func commitInlineIfNeeded(finishPolygon: Bool = true) -> Bool {
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         if !editing { return true }
         editSession.flushNudge()
         if finishPolygon && !editSession.polygonPoints.isEmpty {

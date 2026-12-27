@@ -118,11 +118,18 @@ final class Desk: NSObject, NSWindowDelegate {
         root.addSubview(split)
         root.addSubview(header)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .leftMouseDown, .keyDown, .mouseMoved, .scrollWheel, .otherMouseDown,
+            .leftMouseDown, .rightMouseDown, .keyDown, .mouseMoved, .scrollWheel, .otherMouseDown,
         ]) {
             [weak self] event in
             guard let s = self, event.window === s.window else { return event }
             if s.root.subviews.last is PinPreview { return event }
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                for doc in s.visible {
+                    guard let reader = doc.reader, let card = reader.annotationEditor else { continue }
+                    if card.bounds.contains(card.convert(event.locationInWindow, from: nil)) { return event }
+                    reader.closeAnnotation()
+                }
+            }
             if let folder = s.folder {
                 let p = folder.convert(event.locationInWindow, from: nil)
                 if event.type == .keyDown && event.keyCode == 53 && folder.floating {
@@ -747,7 +754,7 @@ final class Desk: NSObject, NSWindowDelegate {
             if !shownIDs.contains(ObjectIdentifier(d)) {
                 for r in [d.reader, d.editor?.reader].compactMap({ $0 }) {
                     if r.pagePopup.isShown { r.pagePopup.close() }
-                    if r.annotationPopover.isShown { r.annotationPopover.close() }
+                    r.closeAnnotation()
                 }
             }
         }

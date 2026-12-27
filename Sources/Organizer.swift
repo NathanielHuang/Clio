@@ -12,7 +12,7 @@ extension Reader {
         if cropMode { beginCrop() }
         if !findBar.isHidden { hideSearch() }
         endHover()
-        if annotationPopover.isShown { annotationPopover.close() }
+        closeAnnotation()
         clearPDFSelection()
         let view = PageOrganizer(self)
         organizer = view
