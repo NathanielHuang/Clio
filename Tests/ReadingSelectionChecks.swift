@@ -3,7 +3,7 @@ import CoreText
 import PDFKit
 
 // TeX can paint its small left-margin numbers after the whole body row.
-private func numberedPaper(leading: Bool = false) -> Data {
+private func numberedPaper(leading: Bool = false, labels: Bool = true, delimiter: Bool = false) -> Data {
     let data = NSMutableData()
     var box = CGRect(x: 0, y: 0, width: 440, height: 360)
     let context = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
@@ -19,14 +19,83 @@ private func numberedPaper(leading: Bool = false) -> Data {
             let y = 280 - CGFloat(j) * 28
             let body = ["正文标题运动规律", "试验中保留数字2024", "第六次测量，速度为零"][j]
             func label() { write("\(429 + 3 * page + j)", font: "TimesNewRomanPSMT", size: 7, x: 42, y: y) }
-            if leading { label() }
+            if labels && leading { label() }
             write(body, font: "PingFangSC-Regular", size: 14, x: j == 1 ? 90 : 70, y: y)
-            if !leading { label() }
+            if delimiter && j == 0 { write("|", font: "Courier", size: 14, x: 182, y: y) }
+            if labels && !leading { label() }
         }
         context.endPDFPage()
     }
     context.closePDF()
     return data as Data
+}
+
+// Give only the delimiter font a math extension font's very deep descent.
+// Keep the stream, printed glyphs and cross-reference offsets intact.
+private func mathPaper(labels: Bool, leading: Bool) -> Data? {
+    var pdf = numberedPaper(leading: leading, labels: labels, delimiter: true)
+    guard let font = pdf.range(of: Data("+Courier /Flags".utf8)),
+        let field = pdf.range(of: Data("/Descent ".utf8), in: font.upperBound..<pdf.endIndex),
+        let end = pdf[field.upperBound...].firstIndex(of: UInt8(ascii: "/"))
+    else { return nil }
+    let span = field.upperBound..<end
+    guard (5...10).contains(span.count) else { return nil }
+    pdf.replaceSubrange(span, with: "-3009".padding(toLength: span.count, withPad: " ", startingAt: 0).utf8)
+    return pdf
+}
+
+@MainActor private func checkMathSelection(_ reader: Reader, labels: Bool, leading: Bool) {
+    let mode = !labels ? "plain" : (leading ? "leading labels" : "trailing labels")
+    guard let data = mathPaper(labels: labels, leading: leading), reader.load(data),
+        let page = reader.current?.page(at: 0), let text = page.string as NSString?
+    else { return test(false, "math font fixture (\(mode))") }
+    let view = reader.pdf
+    let next = text.range(of: "试验中")
+    guard next.location != NSNotFound, let other = page.selection(for: next) else {
+        return test(false, "math font neighboring row")
+    }
+    let neighbor = other.bounds(for: page)
+    for phrase in ["正", "正文标题", "标题运动"] + (labels ? [] : ["|"]) {
+        let range = text.range(of: phrase)
+        guard range.location != NSNotFound, let raw = page.selection(for: range) else {
+            return test(false, "math font substring")
+        }
+        let box = raw.bounds(for: page)
+        view.currentSelection = raw
+        guard let selected = view.currentSelection else { return test(false, "math font selection") }
+        let fixed = selected.bounds(for: page)
+        test(box.minY < neighbor.maxY && fixed.minY > neighbor.maxY && fixed.minY < 280
+            && fixed.maxY > 290 && fixed.height < 25 && fixed.minX == box.minX && fixed.maxX == box.maxX,
+            "delimiter on the same row does not extend \(phrase) into the next line (\(mode))")
+        // PDFKit can include a line feed in the last character's native
+        // range even though the selected string excludes it.
+        test(selected.string == phrase && selected.attributedString?.string == phrase
+            && selected.range(at: 0, on: page) == raw.range(at: 0, on: page)
+            && (selected.copy() as? PDFSelection)?.bounds(for: page) == fixed,
+            "height correction preserves \(phrase) text and range (\(mode))")
+    }
+    let interior = text.range(of: "标题")
+    let range = NSRange(location: interior.location, length: NSMaxRange(next) - interior.location)
+    let both = page.selection(for: range)
+    view.currentSelection = both
+    let rows = view.currentSelection?.selectionsByLine().map { $0.bounds(for: page) } ?? []
+    test(rows.count == 2 && rows[0].minY > rows[1].maxY && rows[1] == neighbor,
+        "an intentional two-line selection keeps both lines distinct (\(mode))")
+    if !labels {
+        test(view.currentSelection?.string == both?.string
+            && view.currentSelection?.attributedString?.string == both?.attributedString?.string,
+            "correcting unnumbered lines preserves native line breaks and text")
+        view.currentSelection = page.selection(for: interior)
+        let fixed = view.currentSelection?.bounds(for: page)
+        reader.pin()
+        test(fixed != nil && reader.pins.cards.first?.rect == fixed, "a pin excludes the neighboring line")
+        reader.pins.cards.first?.close.handler?()
+        view.currentSelection = page.selection(for: interior)
+        reader.highlight()
+        let mark = page.annotations.first { $0.type == "Highlight" }
+        test(mark?.bounds == fixed && mark?.quadrilateralPoints?.count == 4,
+            "a PDF highlight uses the corrected math line height")
+    }
 }
 
 @MainActor private func checkMarginNumbers(_ reader: Reader, _ page: PDFPage, postDrag: Bool = false) {
@@ -124,6 +193,9 @@ private func numberedPaper(leading: Bool = false) -> Data {
     let responder = desk.window.firstResponder
     reader.frame = desk.split.bounds
     desk.root.addSubview(reader)
+    checkMathSelection(reader, labels: true, leading: false)
+    checkMathSelection(reader, labels: true, leading: true)
+    checkMathSelection(reader, labels: false, leading: false)
     checkNumberedText(reader)
     if reader.load(numberedPaper(leading: true)), let first = reader.current?.page(at: 0),
         let raw = first.selection(for: NSRange(location: 0, length: first.numberOfCharacters))

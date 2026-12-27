@@ -145,6 +145,27 @@ enum ReadingTarget {
             return runs
         }
 
+        // On pages without usable margin labels an inflated rectangle can
+        // contain several lines. Match the selected ink, never the nearest
+        // baseline to the rectangle's center (it may be the next line).
+        func selectionBand(_ box: CGRect, text: String, size: CGFloat, on page: PDFPage, reader: Reader)
+            -> SelectionBand?
+        {
+            // Keep punctuation and math symbols, which can be the whole selection.
+            let selected = text.unicodeScalars.filter { $0.value > 32 && !$0.properties.isWhitespace }
+            guard !selected.isEmpty else { return nil }
+            var match: SelectionBand?
+            for run in rows(page, crop: page.bounds(for: .cropBox), reader: reader)
+            where run.bounds.intersects(box) {
+                let cells = run.glyphs.filter { box.contains(CGPoint(x: $0.bounds.midX, y: $0.baseline)) }
+                guard let first = cells.first, cells.lazy.map(\.value).elementsEqual(selected) else { continue }
+                guard match == nil else { return nil }
+                let ink = cells.reduce(CGRect.null) { $0.union($1.bounds) }
+                match = SelectionBand(baseline: first.baseline, size: size, ink: ink)
+            }
+            return match
+        }
+
         // Confirm the small, detached number on the printed baseline. In some TeX
         // PDFs it is the last string on the line but the leftmost ink on the paper.
         func numberedRows(_ page: PDFPage, reader: Reader) -> [NumberedRow] {
@@ -160,10 +181,12 @@ enum ReadingTarget {
                     abs(number.baseline - first.baseline) < first.size * 0.2
                 else { continue }
                 var last = first
+                var ink = CGRect.null
                 for run in lines[(i + 1)...] {
                     guard let glyph = run.glyphs.last, abs(glyph.baseline - first.baseline) < first.size * 0.2
                     else { break }
                     if glyph.end > last.end { last = glyph }
+                    ink = ink.union(run.bounds)
                 }
                 // The label uses its own small font. PDFKit reports the height of
                 // the adjacent text (and sometimes its width) for these digits.
@@ -177,9 +200,31 @@ enum ReadingTarget {
                     frame.width <= number.size * CGFloat(cells.count) * 1.2 else { continue }
                 result.append(NumberedRow(label: label.key, cells: cells, frame: frame,
                     textStart: first.origin, baseline: number.baseline, size: first.size,
+                    band: SelectionBand(baseline: first.baseline, size: first.size, ink: ink),
                     tail: String(last.value), tailStart: last.origin, end: min(crop.maxX, last.end)))
             }
             return result
+        }
+    }
+
+    // PDFKit applies the largest font descent on a line to every substring.
+    // A math delimiter can reserve several lines even for one normal letter.
+    struct SelectionBand {
+        let baseline, size: CGFloat
+        let ink: CGRect
+
+        static func oversized(_ box: CGRect, for size: CGFloat) -> Bool {
+            size > 0 && box.height > 1.65 * size
+        }
+
+        func fitted(_ box: CGRect) -> CGRect? {
+            guard !ink.isEmpty, Self.oversized(box, for: max(size, ink.height)),
+                box.minY <= baseline, baseline <= box.maxY else { return nil }
+            // Keep a normal text cell around the baseline and include any
+            // actual ink extending beyond it. Never change the selected width.
+            let bottom = max(box.minY, min(baseline - size * 0.25, ink.minY - size * 0.06))
+            let top = min(box.maxY, max(baseline + size * 0.94, ink.maxY + size * 0.06))
+            return CGRect(x: box.minX, y: bottom, width: box.width, height: top - bottom)
         }
     }
 
@@ -188,6 +233,7 @@ enum ReadingTarget {
         let cells: [CGRect]
         let frame: CGRect
         let textStart, baseline, size: CGFloat
+        let band: SelectionBand
         var gutter: CGFloat { frame.maxX }
         let tail: String
         let tailStart, end: CGFloat

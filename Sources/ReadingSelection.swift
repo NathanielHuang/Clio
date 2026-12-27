@@ -101,16 +101,12 @@ final class ReadingSelectionIndex {
                 else { continue }
                 let label = NSRange(location: end - row.cells.count, length: row.cells.count)
                 let body = NSRange(location: start, length: label.location - start)
-                guard var box = page.selection(for: body)?.bounds(for: page),
+                guard let box = page.selection(for: body)?.bounds(for: page),
                     !box.isEmpty, box.minX > row.gutter, abs(box.maxX - row.tailStart) < 3,
                     row.end > row.tailStart, row.end - row.tailStart <= box.height * 2
                 else { continue }
-                // PDFKit may fold an adjacent formula into the same logical line.
-                if box.height > row.size * 1.65 {
-                    box.origin.y = row.baseline - row.size * 0.23
-                    box.size.height = row.size * 1.1
-                }
-                lines.append(Line(range: range, body: body, label: label, row: row, box: box))
+                lines.append(Line(range: range, body: body, label: label, row: row,
+                    box: row.band.fitted(box) ?? box))
             }
             lines.sort { $0.row.frame.midY > $1.row.frame.midY }
         }
@@ -197,11 +193,28 @@ final class ReadingSelectionIndex {
         guard let doc = reader.current, !pages.isEmpty,
             pages.allSatisfy({ $0.document === doc && input.numberOfTextRanges(on: $0) == 1 })
         else { return input }
-        guard pages.contains(where: { !index(on: $0, in: reader).lines.isEmpty })
-        else { return input }
-        var changed = false
+        var changedText = false
+        var changedHeight = false
         var pieces = [PDFSelection]()
         var numbers = [PDFSelection]()
+        func appendText(_ part: PDFSelection, on page: PDFPage, row: ReadingTarget.NumberedRow? = nil) {
+            let box = part.bounds(for: page)
+            var band = row?.band
+            // Avoid extracting page geometry for ordinary text on unnumbered pages.
+            if band == nil, let text = part.attributedString, text.length > 0,
+                let font = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+                ReadingTarget.SelectionBand.oversized(box, for: font.pointSize)
+            {
+                band = reader.readingGeometry.selectionBand(box, text: text.string, size: font.pointSize,
+                    on: page, reader: reader)
+            }
+            if let rect = band?.fitted(box) {
+                pieces.append(PaperSelection.line(part, rect: rect, document: doc))
+                changedHeight = true
+            } else {
+                pieces.append(part)
+            }
+        }
         for part in input.selectionsByLine() {
             guard part.pages.count == 1, let page = part.pages.first, part.numberOfTextRanges(on: page) == 1
             else { return input }
@@ -214,16 +227,16 @@ final class ReadingSelectionIndex {
                         && NSMaxRange(range) <= NSMaxRange($0.range) + 1
                 })
             else {
-                pieces.append(part)
+                appendText(part, on: page)
                 continue
             }
             let body = NSIntersectionRange(line.body, range)
             let fixTail = line.reversedTail && NSMaxRange(range) > line.tail.location
             guard fixTail || body.length != NSIntersectionRange(line.range, range).length else {
-                pieces.append(part)
+                appendText(part, on: page, row: line.row)
                 continue
             }
-            changed = true
+            changedText = true
             if body.length == 0 {
                 if let label = line.number(on: page, within: range) { numbers.append(label) }
                 continue
@@ -233,14 +246,14 @@ final class ReadingSelectionIndex {
                 guard let rect = line.rect(for: body, on: page) else { return input }
                 pieces.append(PaperSelection.line(text, rect: rect, document: doc))
             } else {
-                pieces.append(text)
+                appendText(text, on: page, row: line.row)
             }
         }
         if pieces.isEmpty, !numbers.isEmpty {
             return PaperSelection.join(numbers, document: doc, numbers: true)
         }
-        guard changed, !pieces.isEmpty else { return input }
-        return PaperSelection.join(pieces, document: doc)
+        guard changedText || changedHeight, !pieces.isEmpty else { return input }
+        return PaperSelection.join(pieces, document: doc, preserving: changedText ? nil : input)
     }
 
     // There may be no native selection at all when both ends fall in the
@@ -267,6 +280,7 @@ final class ReadingSelectionIndex {
 final class PaperSelection: PDFSelection {
     private var pieces = [PDFSelection]()
     private var rect: CGRect?
+    private var nativeText = false
     private(set) var onlyNumbers = false
 
     static func line(_ text: PDFSelection, rect: CGRect, document: PDFDocument) -> PaperSelection {
@@ -276,9 +290,16 @@ final class PaperSelection: PDFSelection {
         return line
     }
 
-    static func join(_ parts: [PDFSelection], document: PDFDocument, numbers: Bool = false) -> PaperSelection {
+    static func join(_ parts: [PDFSelection], document: PDFDocument, numbers: Bool = false,
+        preserving input: PDFSelection? = nil) -> PaperSelection {
         let selection = PaperSelection(document: document)
-        selection.add(parts)
+        // A height-only correction must not reconstruct text or insert newlines.
+        if let input {
+            selection.add(input)
+            selection.nativeText = true
+        } else {
+            selection.add(parts)
+        }
         selection.pieces = parts
         selection.onlyNumbers = numbers
         selection.color = .clear
@@ -286,11 +307,11 @@ final class PaperSelection: PDFSelection {
     }
 
     override var string: String? {
-        pieces.isEmpty ? super.string : pieces.compactMap(\.string).joined(separator: "\n")
+        nativeText || pieces.isEmpty ? super.string : pieces.compactMap(\.string).joined(separator: "\n")
     }
 
     override var attributedString: NSAttributedString? {
-        guard !pieces.isEmpty else { return super.attributedString }
+        guard !nativeText, !pieces.isEmpty else { return super.attributedString }
         let text = NSMutableAttributedString()
         for part in pieces {
             if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
@@ -313,6 +334,7 @@ final class PaperSelection: PDFSelection {
         if let copy = result as? PaperSelection {
             copy.rect = rect
             copy.pieces = pieces
+            copy.nativeText = nativeText
             copy.onlyNumbers = onlyNumbers
         }
         return result
