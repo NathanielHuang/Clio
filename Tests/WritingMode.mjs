@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {Compartment, EditorSelection, EditorState} from '@codemirror/state'
-import {ensureSyntaxTree} from '@codemirror/language'
+import {ensureSyntaxTree, syntaxTree} from '@codemirror/language'
 import {history, undo, redo} from '@codemirror/commands'
 import {sourceMarkdown} from '../Web/syntax.js'
 import {writingFlow} from '../Web/writingFlow.js'
@@ -35,14 +35,33 @@ import {
   setColumnAlignment
 } from '../Web/writingTableCore.js'
 
+function parsed(state) {
+  const tree = ensureSyntaxTree(state, state.doc.length, 2000)
+  assert.ok(tree, 'Markdown parsing did not complete')
+  const next = tree === syntaxTree(state) ? state : state.update({}).state
+  assert.equal(syntaxTree(next).length, state.doc.length)
+  return next
+}
+
 function makeState(doc, anchor = 0, head = anchor) {
-  const state = EditorState.create({
+  return parsed(EditorState.create({
     doc,
     selection: EditorSelection.range(anchor, head),
     extensions: [sourceMarkdown(), history()]
-  })
-  ensureSyntaxTree(state, state.doc.length, 2000)
-  return state
+  }))
+}
+
+{
+  // Force a viewport-limited initial parse even on fast machines, then
+  // complete parsing without dispatching an update to the original state.
+  const doc = '![开头](one.png)\n\n' + '普通段落，在首屏之外。\n\n'.repeat(450) + '![末尾](two.png)'
+  const state = EditorState.create({doc, extensions: [sourceMarkdown()]})
+  const paths = s => imagePathRanges(s).map(([at,len]) => doc.slice(at,at+len))
+  assert.ok(syntaxTree(state).length < doc.length)
+  assert.deepEqual(paths(state), ['one.png', 'two.png'])
+  const complete = parsed(state)
+  assert.deepEqual(paths(state), ['one.png', 'two.png'])
+  assert.deepEqual(paths(complete), ['one.png', 'two.png'])
 }
 
 {
@@ -76,11 +95,10 @@ for (const [left, right] of pairs) {
   assert.equal(renderBlocks(left).join('\n'), renderBlocks(right).join('\n'))
   const doc = left + '\n\n' + right + '\n\ntail'
   const compartment = new Compartment()
-  const state = EditorState.create({
+  const state = parsed(EditorState.create({
     doc,
     extensions: [sourceMarkdown(), history(), compartment.of([])]
-  })
-  ensureSyntaxTree(state, state.doc.length, 2000)
+  }))
   const units = collectWritingUnits(state, [{from: 0, to: state.doc.length}])
   const decos = buildWritingDecorations(state, [{from: 0, to: state.doc.length}])
   assert.ok(units.length >= 0 && decos != null)

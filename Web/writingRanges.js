@@ -1,4 +1,4 @@
-import {language, syntaxTree, syntaxTreeAvailable} from '@codemirror/language'
+import {ensureSyntaxTree, language, syntaxTree} from '@codemirror/language'
 import {EditorSelection} from '@codemirror/state'
 import {Decoration} from '@codemirror/view'
 import {fileLanguage} from './syntax.js'
@@ -104,7 +104,9 @@ export function collectLinkDefs(doc) {
 // Reuse the markdown parser to exclude examples in code and ordinary links.
 export function imagePathRanges(state) {
   const doc=state.doc, spans=new Map()
-  const tree=syntaxTreeAvailable(state) ? syntaxTree(state) : state.facet(language).parser.parse(doc.toString())
+  // The parse context can finish before the view publishes a new state.
+  // Use its actual tree. A partial parse must never omit images on Save As.
+  const tree=ensureSyntaxTree(state,doc.length,0) ?? state.facet(language).parser.parse(doc.toString())
   function add(from,to) {
     let raw=doc.sliceString(from,to)
     if(raw.startsWith('<') && raw.endsWith('>')) {
