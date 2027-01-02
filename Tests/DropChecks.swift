@@ -179,10 +179,17 @@ final class FileDrag: NSObject, NSDraggingInfo {
         "dropping a folder alongside files opens a single window-level browser")
     desk.closeFolder()
     guard let originalTab = desk.active, let source = originalTab.editor else { return }
+    // WebKit pauses animation frames in fully covered windows. Try the screen
+    // edge without raising the test window or taking focus from another app.
+    let origin = desk.window.frame.origin
+    if !desk.window.occlusionState.contains(.visible), let screen = desk.window.screen {
+        desk.window.setFrameOrigin(screen.visibleFrame.origin)
+    }
     for kind in ["tex", "md", "txt"] {
         do { try await checkSourceMove(desk, qa, kind: kind) }
         catch { test(false, "\(kind) source drag \(error)") }
     }
+    if desk.window.frame.origin != origin { desk.window.setFrameOrigin(origin) }
     desk.activate(originalTab)
     test(
         drop([img], center(source.web), overWeb: true) && desk.active?.kind == "image",
