@@ -684,6 +684,7 @@ private func checkMarkdownCopy(_ dir: URL) throws {
     test(CGFloat(png.pixelsWide) >= local.width * 2 - 2, "high definition WebKit capture \(png.pixelsWide)px")
     try png.representation(using: .png, properties: [:])!.write(
         to: qa.appendingPathComponent("Markdown-figure.png"))
+    checkPinPreview(card, qa, "Markdown")
     card.expand.handler?()
     test(reading.panels.count == 1 && reading.pins.cards.count == 1, "Markdown floating panel keeps its card")
     reading.panels.first?.close()

@@ -3,23 +3,21 @@ import AppKit
 final class PinImageButton: NSButton, NSDraggingSource {
     var beginDragPayload: (() -> (NSImage, ExcerptDragRegistry.Payload)?)?
     private var downEvent: NSEvent?
-    private var startedDrag = false
     private var activeToken: String?
 
     override func resetCursorRects() { addCursorRect(visibleRect, cursor: .zoomIn) }
 
     override func mouseDown(with event: NSEvent) {
         downEvent = event
-        startedDrag = false
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !startedDrag, let start = downEvent else { return }
+        guard let start = downEvent else { return }
         let dx = event.locationInWindow.x - start.locationInWindow.x
         let dy = event.locationInWindow.y - start.locationInWindow.y
         guard hypot(dx, dy) >= 5 else { return }
         guard let (image, payload) = beginDragPayload?() else { return }
-        startedDrag = true
+        downEvent = nil
         let (token, item) = ExcerptDragRegistry.pasteboardItem(for: payload)
         activeToken = token
         let dragItem = NSDraggingItem(pasteboardWriter: item)
@@ -35,12 +33,12 @@ final class PinImageButton: NSButton, NSDraggingSource {
     }
 
     override func mouseUp(with event: NSEvent) {
-        let wasDrag = startedDrag
+        // The preview consumes the next mouseDown to dismiss itself. AppKit
+        // can still deliver that click's mouseUp to the last pressed button.
+        guard downEvent != nil else { return }
         downEvent = nil
-        startedDrag = false
-        if !wasDrag, let action {
-            sendAction(action, to: target)
-        }
+        guard visibleRect.contains(convert(event.locationInWindow, from: nil)), let action else { return }
+        sendAction(action, to: target)
     }
 
     func draggingSession(

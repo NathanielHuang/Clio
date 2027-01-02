@@ -46,6 +46,61 @@ import WebKit
     capture(desk.header, name + "-bar", qa)
 }
 
+@MainActor func checkPinPreview(_ card: PinCard, _ qa: URL, _ name: String) {
+    guard let window = card.window, let host = window.contentView else {
+        test(false, "\(name) pin card has a window")
+        return
+    }
+    host.layoutSubtreeIfNeeded()
+    let paper = card.paper
+    let center = paper.convert(CGPoint(x: paper.bounds.midX, y: paper.bounds.midY), to: nil)
+    let blank = host.convert(CGPoint(x: 16, y: host.bounds.midY), to: nil)
+    let image = host.convert(CGPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+    func send(_ event: NSEvent) {
+        // Match AppKit's per-event lifetime. Retaining a dismissed preview
+        // through mouseUp would hide an accidental second activation.
+        autoreleasepool { NSApp.sendEvent(event) }
+    }
+    func mouse(_ type: NSEvent.EventType, _ p: CGPoint) {
+        send(NSEvent.mouseEvent(
+            with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
+            pressure: type == .leftMouseDown ? 1 : 0)!)
+    }
+    func click(_ p: CGPoint) {
+        mouse(.leftMouseDown, p)
+        mouse(.leftMouseUp, p)
+    }
+    var showing: Bool { card.preview?.superview === host }
+    defer { card.preview?.dismiss() }
+    click(center)
+    test(showing, "\(name) clicking a pin shows a temporary preview")
+    guard showing else { return }
+    autoreleasepool { capture(host, name + "-peek", qa) }
+    mouse(.leftMouseDown, blank)
+    test(!showing, "\(name) clicking outside the image dismisses the pin preview on mouse down")
+    mouse(.leftMouseUp, blank)
+    test(!showing, "\(name) releasing the blank click keeps the pin preview closed")
+    guard !showing else { return }
+
+    for (point, target) in [(image, "enlarged image"), (center, "original pin position")] {
+        click(center)
+        let reopened = showing
+        click(point)
+        test(reopened && !showing, "\(name) clicking the \(target) closes the reopened preview")
+    }
+    click(center)
+    let opened = showing
+    send(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+        charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
+    test(opened && !showing, "\(name) Escape closes the pin preview")
+    mouse(.leftMouseDown, center)
+    mouse(.leftMouseUp, blank)
+    test(!showing, "\(name) releasing outside the pin cancels its click")
+}
+
 @MainActor private func checkPins(_ r: Reader, _ qa: URL, _ name: String) {
     guard let doc = r.current, let first = doc.page(at: 0), let second = doc.page(at: 1) else { return }
     let a = first.selection(for: first.bounds(for: .cropBox))?.selectionsByLine() ?? []
@@ -203,15 +258,8 @@ import WebKit
             && abs(board.frame.maxY - (stageBounds.maxY - 12)) < 2,
         "\(name) pins snap back gently near top-right edge")
     checkShelfGrip(board, qa, name)
-    newest.paper.performClick(nil)
-    test(
-        newest.preview?.superview === board.window?.contentView && r.panels.isEmpty,
-        "clicking the image only shows a temporary preview")
-    if let view = newest.preview {
-        view.layoutSubtreeIfNeeded()
-        capture(view.superview ?? view, name + "-peek", qa)
-        view.dismiss()
-    }
+    checkPinPreview(newest, qa, name)
+    test(r.panels.isEmpty && board.cards.first === newest, "\(name) temporary preview leaves the pin in place")
     newest.expand.performClick(nil)
     newest.expand.performClick(nil)
     test(
