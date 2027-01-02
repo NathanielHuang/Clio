@@ -178,7 +178,12 @@ final class FileDrag: NSObject, NSDraggingInfo {
         desk.folder?.root.url.path == qa.normalized.path && desk.folder?.shown == true,
         "dropping a folder alongside files opens a single window-level browser")
     desk.closeFolder()
-    guard let source = desk.active?.editor else { return }
+    guard let originalTab = desk.active, let source = originalTab.editor else { return }
+    for kind in ["tex", "md", "txt"] {
+        do { try await checkSourceMove(desk, qa, kind: kind) }
+        catch { test(false, "\(kind) source drag \(error)") }
+    }
+    desk.activate(originalTab)
     test(
         drop([img], center(source.web), overWeb: true) && desk.active?.kind == "image",
         "TeX source accepts a dragged image as a document")

@@ -9,6 +9,7 @@ import {autocompletion} from '@codemirror/autocomplete'
 import {sourcePanel,previewFinder} from './find.js'
 import {renderArticle,revealDetails} from './markdown.js'
 import {scrollMap,texScrollMap} from './scroll.js'
+import {selectionMove} from './selectionMove.js'
 import {texCompletionSource,definition} from './texComplete.js'
 import {
   commitActiveTableDraft,
@@ -426,8 +427,8 @@ function create(text,k,mode,token=0,extension='',writing=false) {
     EditorState.phrases.of({Find:'查找',Replace:'替换','next':'下一个','previous':'上一个'})
   ]
   if(k==='md') ext.push(highlightActiveLine(),sourceMarkdown(),placeholder('开始写作…'),
-    writingCompartment.of(writingMode?writingExtensions(writingCallbacks):[]))
-  else ext.push(lineNumbers(),highlightActiveLineGutter(),highlightActiveLine())
+    writingCompartment.of(writingMode?writingExtensions(writingCallbacks):selectionMove))
+  else ext.push(selectionMove,lineNumbers(),highlightActiveLineGutter(),highlightActiveLine())
   if(k==='txt' && fileLanguage(extension))ext.push(fileLanguage(extension))
   if(k==='tex') {
     ext.push(
@@ -619,7 +620,7 @@ function setPresentation(n,writing) {
   if(nextWriting!==writingMode) {
     writingMode=nextWriting
     if(view && kind==='md') {
-      view.dispatch({effects:writingCompartment.reconfigure(writingMode?writingExtensions(writingCallbacks):[])})
+      view.dispatch({effects:writingCompartment.reconfigure(writingMode?writingExtensions(writingCallbacks):selectionMove)})
       if(writingMode && folds?.size) view.dispatch({effects:restoreDisclosureEffect.of(folds)})
     }
   }

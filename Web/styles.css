@@ -116,6 +116,38 @@ main {
 .cm-editor.cm-focused {outline:none}
 .cm-editor .cm-placeholder {color:var(--dim)}
 .cm-editor .cm-selectionBackground,.cm-editor.cm-focused>.cm-scroller>.cm-selectionLayer .cm-selectionBackground {background:var(--selected)}
+.cm-moving-text .cm-scroller,.cm-moving-text .cm-content {cursor:grabbing}
+.cm-moving-text .cm-selectionBackground {opacity:.65}
+.cm-move-layer {
+  position:absolute;inset:0;z-index:20;overflow:hidden;
+  pointer-events:none;user-select:none;-webkit-user-select:none;
+}
+.cm-move-card,.cm-move-caret {position:absolute;left:0;top:0}
+.cm-move-card {max-width:min(260px,65%)}
+.cm-move-card span {
+  display:block;overflow:hidden;white-space:pre;text-overflow:ellipsis;
+  padding:4px 9px;border:1px solid light-dark(#63588425,#c9c5ed33);border-radius:7px;
+  background:light-dark(#f6f5fc,#343441);color:var(--ink);
+  font:clamp(12px,calc(13px * var(--source-zoom,1)),16px)/1.4 var(--source-font);
+  box-shadow:0 3px 10px #1514271c,0 1px 2px #1514270d;
+  opacity:0;transform:translateY(6px) scale(.975);transform-origin:12px bottom;
+  transition:opacity 95ms ease-out,transform 125ms cubic-bezier(.2,.75,.3,1)
+}
+.cm-move-layer.lifted .cm-move-card span {opacity:1;transform:none}
+.cm-move-caret {width:2px;border-radius:1px;background:light-dark(#7065a7,#b9afe6)}
+.cm-move-caret::before {
+  content:"";position:absolute;top:-2px;left:-1.5px;width:5px;height:5px;
+  background:inherit;border-radius:50%
+}
+.cm-move-layer:not(.lifted) .cm-move-caret {visibility:hidden}
+.cm-selectionBackground::after {
+  content:"";position:absolute;inset:0;opacity:0;background:light-dark(#9583c738,#b0a4ec40);
+  transition:opacity 240ms ease-out
+}
+.cm-move-landed .cm-selectionBackground::after {opacity:1;transition:none}
+@media (prefers-reduced-motion:reduce) {
+  .cm-move-card span,.cm-selectionBackground::after {transition:none;transform:none}
+}
 .cm-editor .cm-content .cm-searchMatch {background:var(--hit);outline:0}
 .cm-editor .cm-content .cm-searchMatch-selected {background:var(--current)}
 .cm-tooltip.cm-tooltip-autocomplete {

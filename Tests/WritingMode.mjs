@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {Compartment, EditorSelection, EditorState} from '@codemirror/state'
 import {ensureSyntaxTree, syntaxTree} from '@codemirror/language'
 import {history, undo, redo} from '@codemirror/commands'
+import {moveSelection} from '../Web/selectionMove.js'
 import {sourceMarkdown} from '../Web/syntax.js'
 import {writingFlow} from '../Web/writingFlow.js'
 import {compositionStateField, mathBlockField} from '../Web/writingMath.js'
@@ -207,6 +208,40 @@ assert.equal(uState.doc.toString(), initDoc + '甲')
 redo(viewShim)
 assert.equal(uState.doc.toString(), initDoc + '甲乙')
 console.log('写作/源码切换保留统一撤销重做历史验证通过。')
+
+// Use original UTF-16 offsets even when deleting before the destination.
+{
+  const part='\\alpha + β\n中文🌊e\u0301', doc='ab'+part+'cd'
+  const from=2, to=from+part.length
+  for(const reverse of [true,false]) {
+    for(const [pos,expected] of [[0,part+'abcd'],[1,'a'+part+'bcd'],
+      [to+1,'abc'+part+'d'],[doc.length,'abcd'+part]]) {
+      const selection=reverse?EditorSelection.single(to,from):EditorSelection.single(from,to)
+      let state=EditorState.create({doc,selection,extensions:[history()]})
+      const shim={get state(){return state},dispatch(tr){state=tr.state}}
+      const tr=state.update(moveSelection(state,pos))
+      assert.equal(tr.isUserEvent('move.drop'),true)
+      state=tr.state
+      assert.equal(state.doc.toString(),expected)
+      const r=state.selection.main
+      assert.equal(state.sliceDoc(r.from,r.to),part)
+      assert.equal(r.anchor>r.head,reverse)
+      assert.ok(undo(shim))
+      assert.equal(state.doc.toString(),doc)
+      assert.ok(state.selection.eq(selection))
+      assert.ok(redo(shim))
+      assert.equal(state.doc.toString(),expected)
+    }
+  }
+  const state=EditorState.create({doc,selection:{anchor:from,head:to}})
+  for(const pos of [-1,from,from+2,to,doc.length+1,null]) assert.equal(moveSelection(state,pos),null)
+  assert.equal(moveSelection(EditorState.create({doc}),doc.length),null)
+  const locked=EditorState.create({doc,selection:state.selection,extensions:EditorState.readOnly.of(true)})
+  const multi=EditorState.create({doc,extensions:EditorState.allowMultipleSelections.of(true),
+    selection:EditorSelection.create([EditorSelection.range(0,1),state.selection.main])})
+  for(const s of [locked,multi]) assert.equal(moveSelection(s,doc.length),null)
+}
+console.log('源码跨行移动、反向选择、选区内释放和一步撤销重做验证通过。')
 
 // 5. GFM inline/block decorations, task lists, links, disclosures, outline, list indentation, readable copy.
 const fullDoc = [
